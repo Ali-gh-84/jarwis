@@ -1,0 +1,5400 @@
+# jarwis project with input in bot telegram
+
+import os
+import re
+import json
+import time
+import asyncio
+import subprocess
+import ctypes
+import shutil
+import winreg
+from pathlib import Path
+import pyperclip
+
+import psutil
+import ollama
+import pyautogui
+
+from dotenv import load_dotenv
+
+from telegram import Update
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    ContextTypes,
+    filters,
+)
+
+
+# ============================================================
+# ENV
+# ============================================================
+
+load_dotenv()
+
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+TELEGRAM_ALLOWED_CHAT_ID = os.getenv("TELEGRAM_ALLOWED_CHAT_ID")
+
+if not TELEGRAM_BOT_TOKEN:
+    raise RuntimeError(
+        "TELEGRAM_BOT_TOKEN داخل فایل .env تنظیم نشده است."
+    )
+
+
+# ============================================================
+# GLOBAL STATE
+# ============================================================
+
+last_focused_window = None
+
+current_user_request = ""
+current_request_allows_new_window = False
+
+
+# ============================================================
+# OLLAMA CONFIG
+# ============================================================
+
+OLLAMA_MODEL = "llama3.2"
+
+
+# ============================================================
+# TEXT NORMALIZATION
+# ============================================================
+
+def normalize_text_for_typing(text: str) -> str:
+    """
+    تبدیل escapeهای Unicode مثل:
+    \\u0639\\u0644\\u06cc
+
+    به:
+    علی
+    """
+
+    if not isinstance(text, str):
+        return str(text)
+
+    try:
+        if "\\u" in text or "\\U" in text:
+            text = re.sub(
+                r'\\u([0-9a-fA-F]{4})',
+                lambda m: chr(int(m.group(1), 16)),
+                text
+            )
+
+            text = re.sub(
+                r'\\U([0-9a-fA-F]{8})',
+                lambda m: chr(int(m.group(1), 16)),
+                text
+            )
+
+    except Exception:
+        pass
+
+    return text
+
+
+def is_ascii(text: str) -> bool:
+    try:
+        text.encode("ascii")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+# ============================================================
+# WINDOW MANAGEMENT
+# ============================================================
+
+def _native_foreground():
+    try:
+        return ctypes.windll.user32.GetForegroundWindow()
+    except Exception:
+        return None
+
+
+def _activate_window(hwnd):
+    try:
+        user32 = ctypes.windll.user32
+
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+
+        return True
+
+    except Exception as e:
+        print("Window activation error:", e)
+        return False
+
+
+def _window_matches_app(title: str, app: str) -> bool:
+
+    if not title:
+        return False
+
+    title = title.lower()
+
+    app = _normalize_app_name(app)
+
+    patterns = APP_ALIASES.get(
+        app,
+        [app]
+    )
+
+    return any(
+        _normalize_app_name(pattern) in title
+        for pattern in patterns
+    )
+
+
+def _get_app_windows(app):
+
+    windows = []
+
+    try:
+        import pygetwindow as gw
+
+        for window in gw.getAllWindows():
+
+            title = window.title
+
+            if _window_matches_app(title, app):
+
+                windows.append(window)
+
+    except Exception as e:
+
+        print("Window enumeration error:", e)
+
+    return windows
+
+
+def focus_app_window(app):
+
+    global last_focused_window
+
+    windows = _get_app_windows(app)
+
+    if not windows:
+        return False
+
+    window = windows[0]
+
+    try:
+
+        hwnd = window._hWnd
+
+        if _activate_window(hwnd):
+
+            last_focused_window = hwnd
+
+            time.sleep(0.3)
+
+            return True
+
+    except Exception as e:
+
+        print("Focus error:", e)
+
+    return False
+
+
+def _actual_foreground_is_app(app):
+
+    try:
+
+        import pygetwindow as gw
+
+        hwnd = _native_foreground()
+
+        if not hwnd:
+            return False
+
+        for window in gw.getAllWindows():
+
+            if getattr(window, "_hWnd", None) == hwnd:
+
+                return _window_matches_app(
+                    window.title,
+                    app
+                )
+
+    except Exception:
+        pass
+
+    return False
+
+
+def _wait_and_focus(app, timeout=3):
+
+    start = time.time()
+
+    while time.time() - start < timeout:
+
+        if focus_app_window(app):
+
+            return True
+
+        time.sleep(0.2)
+
+    return False
+
+# ============================================================
+# SMART APPLICATION DISCOVERY
+# ============================================================
+
+APP_PATHS = {
+    "chrome": shutil.which("chrome")
+    or r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+
+    "firefox": shutil.which("firefox")
+    or r"C:\Program Files\Mozilla Firefox\firefox.exe",
+
+    "notepad": "notepad.exe",
+
+    "calculator": "calc.exe",
+
+    "spotify": os.path.expandvars(
+        r"%APPDATA%\Spotify\Spotify.exe"
+    ),
+}
+
+
+APP_ALIASES = {
+    "chrome": [
+        "chrome",
+        "google chrome",
+    ],
+
+    "firefox": [
+        "firefox",
+        "mozilla firefox",
+    ],
+
+    "notepad": [
+        "notepad",
+        "دفترچه یادداشت",
+    ],
+
+    "calculator": [
+        "calculator",
+        "calc",
+        "ماشین حساب",
+    ],
+
+    "spotify": [
+        "spotify",
+    ],
+
+    "vscode": [
+        "visual studio code",
+        "vs code",
+        "vscode",
+        "code",
+    ],
+
+    "webstorm": [
+        "webstorm",
+        "web storm",
+    ],
+
+    "pycharm": [
+        "pycharm",
+        "py charm",
+    ],
+
+    "intellij": [
+        "intellij",
+        "intellij idea",
+    ],
+
+    "phpstorm": [
+        "phpstorm",
+        "php storm",
+    ],
+
+    "goland": [
+        "goland",
+        "go land",
+    ],
+
+    "rider": [
+        "rider",
+    ],
+
+    "clion": [
+        "clion",
+        "clion ide",
+    ],
+}
+
+
+def _normalize_app_name(name: str) -> str:
+    """
+    Normalize application names for searching.
+    """
+
+    if not name:
+        return ""
+
+    name = name.lower().strip()
+
+    # Remove common executable extensions
+    for ext in [".exe", ".lnk", ".url"]:
+        if name.endswith(ext):
+            name = name[:-len(ext)]
+
+    # Normalize separators
+    name = name.replace("_", " ")
+    name = name.replace("-", " ")
+
+    # Remove duplicate spaces
+    name = re.sub(r"\s+", " ", name)
+
+    return name.strip()
+
+
+def _get_start_menu_paths():
+    """
+    Return Windows Start Menu locations.
+    """
+
+    paths = []
+
+    appdata = os.getenv("APPDATA")
+    programdata = os.getenv("PROGRAMDATA")
+
+    if appdata:
+        paths.append(
+            Path(appdata)
+            / "Microsoft"
+            / "Windows"
+            / "Start Menu"
+            / "Programs"
+        )
+
+    if programdata:
+        paths.append(
+            Path(programdata)
+            / "Microsoft"
+            / "Windows"
+            / "Start Menu"
+            / "Programs"
+        )
+
+    return [
+        path
+        for path in paths
+        if path.exists()
+    ]
+
+
+def _search_start_menu(app_name: str):
+    """
+    Search Windows Start Menu for an application.
+    """
+
+    normalized = _normalize_app_name(app_name)
+
+    candidates = []
+
+    for start_menu in _get_start_menu_paths():
+
+        try:
+            for file in start_menu.rglob("*"):
+
+                if not file.is_file():
+                    continue
+
+                filename = _normalize_app_name(file.stem)
+
+                if normalized in filename or filename in normalized:
+
+                    if file.suffix.lower() in [
+                        ".exe",
+                        ".lnk",
+                    ]:
+                        candidates.append(str(file))
+
+        except Exception as e:
+            print("Start Menu search error:", e)
+
+    return candidates
+
+
+def _search_common_program_directories(app_name: str):
+    """
+    Search common Windows application directories.
+    """
+
+    normalized = _normalize_app_name(app_name)
+
+    directories = []
+
+    program_files = os.getenv("PROGRAMFILES")
+    program_files_x86 = os.getenv("PROGRAMFILES(X86)")
+    local_app_data = os.getenv("LOCALAPPDATA")
+
+    if program_files:
+        directories.append(Path(program_files))
+
+    if program_files_x86:
+        directories.append(Path(program_files_x86))
+
+    if local_app_data:
+        directories.append(Path(local_app_data))
+
+    candidates = []
+
+    for base_dir in directories:
+
+        if not base_dir.exists():
+            continue
+
+        try:
+
+            # Only search a limited depth.
+            for path in base_dir.glob("*"):
+
+                if not path.is_dir():
+                    continue
+
+                folder_name = _normalize_app_name(path.name)
+
+                if (
+                    normalized in folder_name
+                    or folder_name in normalized
+                ):
+
+                    # Search executable inside matching folder
+                    for exe in path.rglob("*.exe"):
+
+                        exe_name = _normalize_app_name(exe.stem)
+
+                        if (
+                            normalized in exe_name
+                            or exe_name in normalized
+                            or normalized in folder_name
+                        ):
+                            candidates.append(str(exe))
+
+        except Exception as e:
+            print(
+                f"Program directory search error: {e}"
+            )
+
+    return candidates
+
+
+def _search_windows_registry(app_name: str):
+    """
+    Search installed applications in Windows Registry.
+    """
+
+    normalized = _normalize_app_name(app_name)
+
+    registry_locations = [
+        (
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+        ),
+        (
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+        ),
+        (
+            winreg.HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+        ),
+    ]
+
+    candidates = []
+
+    for hive, key_path in registry_locations:
+
+        try:
+
+            with winreg.OpenKey(hive, key_path) as root:
+
+                count = winreg.QueryInfoKey(root)[0]
+
+                for i in range(count):
+
+                    try:
+                        subkey_name = winreg.EnumKey(root, i)
+
+                        with winreg.OpenKey(
+                            root,
+                            subkey_name
+                        ) as app_key:
+
+                            display_name = ""
+
+                            try:
+                                display_name = winreg.QueryValueEx(
+                                    app_key,
+                                    "DisplayName"
+                                )[0]
+                            except OSError:
+                                pass
+
+                            if not display_name:
+                                continue
+
+                            display_normalized = (
+                                _normalize_app_name(
+                                    display_name
+                                )
+                            )
+
+                            if (
+                                normalized not in display_normalized
+                                and display_normalized not in normalized
+                            ):
+                                continue
+
+                            install_location = ""
+
+                            try:
+                                install_location = (
+                                    winreg.QueryValueEx(
+                                        app_key,
+                                        "InstallLocation"
+                                    )[0]
+                                )
+                            except OSError:
+                                pass
+
+                            if install_location:
+                                location = Path(
+                                    install_location
+                                )
+
+                                if location.exists():
+
+                                    for exe in location.rglob(
+                                        "*.exe"
+                                    ):
+                                        candidates.append(
+                                            str(exe)
+                                        )
+
+                    except Exception:
+                        continue
+
+        except Exception as e:
+            print(
+                f"Registry search error: {e}"
+            )
+
+    return candidates
+
+
+def discover_application(app_name: str):
+    """
+    Discover an application automatically.
+
+    Search order:
+
+    1. PATH
+    2. Start Menu
+    3. Common Program directories
+    4. Windows Registry
+    """
+
+    normalized = _normalize_app_name(app_name)
+
+    if not normalized:
+        return None
+
+    # --------------------------------------------------------
+    # 1. PATH
+    # --------------------------------------------------------
+
+    path_result = shutil.which(normalized)
+
+    if path_result:
+        return path_result
+
+    # --------------------------------------------------------
+    # 2. Start Menu
+    # --------------------------------------------------------
+
+    candidates = _search_start_menu(normalized)
+
+    if candidates:
+        return candidates[0]
+
+    # --------------------------------------------------------
+    # 3. Program directories
+    # --------------------------------------------------------
+
+    candidates = _search_common_program_directories(
+        normalized
+    )
+
+    if candidates:
+        return candidates[0]
+
+    # --------------------------------------------------------
+    # 4. Registry
+    # --------------------------------------------------------
+
+    candidates = _search_windows_registry(
+        normalized
+    )
+
+    if candidates:
+        return candidates[0]
+
+    return None
+
+
+def resolve_application(app_name: str):
+    """
+    Resolve application name to executable/path.
+    """
+
+    normalized = _normalize_app_name(app_name)
+
+    # --------------------------------------------------------
+    # Existing known application
+    # --------------------------------------------------------
+
+    if normalized in APP_PATHS:
+
+        path = APP_PATHS[normalized]
+
+        if path and (
+            path == normalized
+            or os.path.exists(path)
+            or shutil.which(path)
+        ):
+            return path
+
+    # --------------------------------------------------------
+    # Alias lookup
+    # --------------------------------------------------------
+
+    for canonical_name, aliases in APP_ALIASES.items():
+
+        for alias in aliases:
+
+            if normalized == _normalize_app_name(alias):
+
+                if canonical_name in APP_PATHS:
+
+                    path = APP_PATHS[canonical_name]
+
+                    if (
+                        path == canonical_name
+                        or os.path.exists(path)
+                        or shutil.which(path)
+                    ):
+                        return path
+
+                discovered = discover_application(
+                    canonical_name
+                )
+
+                if discovered:
+                    APP_PATHS[canonical_name] = discovered
+
+                    return discovered
+
+    # --------------------------------------------------------
+    # Direct discovery
+    # --------------------------------------------------------
+
+    discovered = discover_application(
+        normalized
+    )
+
+    if discovered:
+
+        APP_PATHS[normalized] = discovered
+
+        return discovered
+
+    return None
+
+# ============================================================
+# OPEN APPLICATION
+# ============================================================
+
+def open_app(app: str, force_new: bool = False):
+
+    app = _normalize_app_name(app)
+
+    path = resolve_application(app)
+
+    if not path:
+
+        return {
+            "success": False,
+            "message": (
+                f"Application '{app}' "
+                f"could not be found."
+            )
+        }
+
+    try:
+
+        # ----------------------------------------------------
+        # Existing application window
+        # ----------------------------------------------------
+
+        if not force_new:
+
+            if _get_app_windows(app):
+
+                focused = focus_app_window(app)
+
+                return {
+                    "success": focused,
+                    "message": (
+                        f"{app} was already open "
+                        f"and focused."
+                    )
+                }
+
+        # ----------------------------------------------------
+        # Launch
+        # ----------------------------------------------------
+
+        if path.lower().endswith(".lnk"):
+
+            os.startfile(path)
+
+        else:
+
+            subprocess.Popen(
+                [path],
+                shell=False
+            )
+
+        # ----------------------------------------------------
+        # Wait for application window
+        # ----------------------------------------------------
+
+        time.sleep(1)
+
+        focused = _wait_and_focus(
+            app,
+            timeout=5
+        )
+
+        return {
+            "success": True,
+            "message": (
+                f"{app} opened successfully."
+                if focused
+                else
+                f"{app} launched successfully, "
+                f"but window focus could not be confirmed."
+            ),
+            "path": path,
+            "focused": focused
+        }
+
+    except Exception as e:
+
+        return {
+            "success": False,
+            "message": str(e),
+            "path": path
+        }
+
+
+# ============================================================
+# UNICODE TYPING
+# ============================================================
+
+def send_unicode(text: str):
+
+    user32 = ctypes.windll.user32
+
+    KEYEVENTF_UNICODE = 0x0004
+    KEYEVENTF_KEYUP = 0x0002
+
+    for char in text:
+
+        code = ord(char)
+
+        inputs = (ctypes.c_ulong * 8)()
+
+        class KEYBDINPUT(ctypes.Structure):
+            _fields_ = [
+                ("wVk", ctypes.c_ushort),
+                ("wScan", ctypes.c_ushort),
+                ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong),
+                ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))
+            ]
+
+        class INPUT(ctypes.Structure):
+            _fields_ = [
+                ("type", ctypes.c_ulong),
+                ("ki", KEYBDINPUT)
+            ]
+
+        extra = ctypes.c_ulong(0)
+
+        key_down = INPUT(
+            type=1,
+            ki=KEYBDINPUT(
+                0,
+                code,
+                KEYEVENTF_UNICODE,
+                0,
+                ctypes.pointer(extra)
+            )
+        )
+
+        key_up = INPUT(
+            type=1,
+            ki=KEYBDINPUT(
+                0,
+                code,
+                KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                0,
+                ctypes.pointer(extra)
+            )
+        )
+
+        user32.SendInput(
+            1,
+            ctypes.byref(key_down),
+            ctypes.sizeof(INPUT)
+        )
+
+        user32.SendInput(
+            1,
+            ctypes.byref(key_up),
+            ctypes.sizeof(INPUT)
+        )
+
+        time.sleep(0.002)
+
+def type_text(text: str):
+    """
+    Type exact text using clipboard + paste.
+
+    This preserves:
+    - spaces
+    - punctuation
+    - capitalization
+    - Persian characters
+    - English characters
+    - numbers
+    """
+
+    text = normalize_text_for_typing(text)
+
+    try:
+        if not text:
+            return {
+                "success": False,
+                "message": "Text is empty."
+            }
+
+        # Copy exact text to clipboard
+        pyperclip.copy(text)
+
+        time.sleep(0.1)
+
+        # Paste into currently focused application
+        pyautogui.hotkey(
+            "ctrl",
+            "v"
+        )
+
+        time.sleep(0.1)
+
+        return {
+            "success": True,
+            "message": "Text typed successfully.",
+            "text": text
+        }
+
+    except Exception as e:
+
+        return {
+            "success": False,
+            "message": str(e)
+        }
+
+# ============================================================
+# OPEN APP + TYPE
+# ============================================================
+
+def open_app_and_type(
+    app: str,
+    text: str,
+    force_new: bool = False
+):
+
+    result = open_app(
+        app,
+        force_new=force_new
+    )
+
+    if not result["success"]:
+        return result
+
+    time.sleep(0.5)
+
+    if not _wait_and_focus(app):
+
+        return {
+            "success": False,
+            "message": f"Could not focus {app}."
+        }
+
+    time.sleep(0.3)
+
+    return type_text(text)
+
+
+# ============================================================
+# CHROME NEW TAB + TYPE
+# ============================================================
+
+def chrome_new_tab_type(
+    text: str,
+    press_enter: bool = True
+):
+    """
+    Open Chrome, create a new tab, type exact text,
+    and optionally press Enter.
+    """
+
+    text = normalize_text_for_typing(text)
+
+    if not text:
+        return {
+            "success": False,
+            "message": "Text is empty."
+        }
+
+    # --------------------------------------------------------
+    # Make sure Chrome exists
+    # --------------------------------------------------------
+
+    chrome_windows = _get_app_windows("chrome")
+
+    if not chrome_windows:
+        result = open_app("chrome")
+
+        if not result["success"]:
+            return result
+
+        time.sleep(1)
+
+    # --------------------------------------------------------
+    # Focus Chrome
+    # --------------------------------------------------------
+
+    if not _wait_and_focus("chrome"):
+        return {
+            "success": False,
+            "message": "Could not focus Chrome."
+        }
+
+    time.sleep(0.5)
+
+    # --------------------------------------------------------
+    # OPEN NEW TAB
+    # --------------------------------------------------------
+
+    pyautogui.hotkey("ctrl", "t")
+
+    time.sleep(0.5)
+
+    # --------------------------------------------------------
+    # TYPE TEXT
+    # --------------------------------------------------------
+
+    type_result = type_text(text)
+
+    if not type_result["success"]:
+        return {
+            "success": False,
+            "message": (
+                "New Chrome tab opened, "
+                "but typing failed: "
+                + str(type_result.get("message"))
+            )
+        }
+
+    # --------------------------------------------------------
+    # PRESS ENTER
+    # --------------------------------------------------------
+
+    if press_enter:
+        pyautogui.press("enter")
+        time.sleep(0.5)
+
+    return {
+        "success": True,
+        "message": "Chrome new tab opened, text typed, and Enter pressed.",
+        "text": text,
+        "new_tab": True,
+        "enter_pressed": press_enter
+    }
+
+
+# ============================================================
+# MOUSE / KEYBOARD
+# ============================================================
+
+def get_mouse_position():
+
+    x, y = pyautogui.position()
+
+    return {
+        "x": x,
+        "y": y
+    }
+
+
+def move_mouse(x: int, y: int):
+
+    pyautogui.moveTo(
+        x,
+        y,
+        duration=0.2
+    )
+
+    return {
+        "success": True
+    }
+
+
+def click_mouse(
+    x=None,
+    y=None,
+    button="left"
+):
+
+    if x is not None and y is not None:
+
+        pyautogui.click(
+            x,
+            y,
+            button=button
+        )
+
+    else:
+
+        pyautogui.click(
+            button=button
+        )
+
+    return {
+        "success": True
+    }
+
+
+def press_key(key: str):
+
+    pyautogui.press(key)
+
+    return {
+        "success": True
+    }
+
+
+def hotkey(*keys):
+
+    pyautogui.hotkey(*keys)
+
+    return {
+        "success": True
+    }
+
+
+# ============================================================
+# SCREENSHOT
+# ============================================================
+
+SCREENSHOT_PATH = "screen.png"
+
+
+def take_screenshot():
+
+    try:
+
+        image = pyautogui.screenshot()
+
+        image.save(
+            SCREENSHOT_PATH
+        )
+
+        return {
+            "success": True,
+            "path": SCREENSHOT_PATH
+        }
+
+    except Exception as e:
+
+        return {
+            "success": False,
+            "message": str(e)
+        }
+
+
+# ============================================================
+# PROCESSES
+# ============================================================
+
+def get_processes():
+
+    processes = []
+
+    for proc in psutil.process_iter(
+        ["pid", "name"]
+    ):
+
+        try:
+
+            processes.append({
+                "pid": proc.info["pid"],
+                "name": proc.info["name"]
+            })
+
+        except Exception:
+            pass
+
+    return processes[:100]
+
+
+# ============================================================
+# DIRECT TYPING PARSER
+# ============================================================
+
+def _extract_exact_text_after_write_command(text):
+
+    patterns = [
+
+        r"^\s*(?:type|write|enter)\s+(.+?)\s*$",
+
+        r"^\s*(?:تایپ کن|بنویس|وارد کن)\s+(.+?)\s*$",
+
+    ]
+
+    for pattern in patterns:
+
+        match = re.match(
+            pattern,
+            text,
+            flags=re.IGNORECASE
+        )
+
+        if match:
+
+            return match.group(1)
+
+    return None
+
+
+def parse_direct_typing_command(user_input):
+
+    text = user_input.strip()
+
+    exact_text = _extract_exact_text_after_write_command(
+        text
+    )
+
+    if exact_text:
+
+        return {
+            "type": "direct_type",
+            "text": exact_text
+        }
+
+    return None
+
+
+# ============================================================
+# TOOL SCHEMA
+# ============================================================
+
+tools = [
+
+    {
+    "type": "function",
+    "function": {
+        "name": "chrome_new_tab_type",
+        "description": """
+Open Google Chrome, create a NEW browser tab, type the exact requested text
+into the new tab's address bar, and optionally press Enter.
+
+Use this tool when the user asks to:
+- open a new Chrome tab
+- search something in a new Chrome tab
+- type something into a new Chrome tab
+- open a new tab and search/navigate to something
+
+This tool performs the computer action itself.
+
+The text argument must contain ONLY the exact text the user wants typed.
+Do not include explanations, quotes, or instructions inside text.
+""",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": """
+The exact text that must be typed into Chrome.
+Do not modify, translate, summarize, or add anything.
+"""
+                },
+                "press_enter": {
+                    "type": "boolean",
+                    "description": """
+Whether to press Enter after typing.
+Set this to true when the user asks to press Enter,
+search, submit, or execute the entered text.
+""",
+                    "default": True
+                }
+            },
+            "required": [
+                "text"
+            ]
+        }
+    }
+},
+
+    {
+        "type": "function",
+        "function": {
+            "name": "open_app_and_type",
+            "description": "Open an application and type exact text.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app": {
+                        "type": "string"
+                    },
+                    "text": {
+                        "type": "string"
+                    },
+                    "force_new": {
+                        "type": "boolean"
+                    }
+                },
+                "required": [
+                    "app",
+                    "text"
+                ]
+            }
+        }
+    },
+
+    {
+        "type": "function",
+        "function": {
+            "name": "open_app",
+            "description": "Open or focus an application.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app": {
+                        "type": "string"
+                    },
+                    "force_new": {
+                        "type": "boolean"
+                    }
+                },
+                "required": [
+                    "app"
+                ]
+            }
+        }
+    },
+
+    {
+        "type": "function",
+        "function": {
+            "name": "type_text",
+            "description": "Type exact text into the currently focused application.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "text"
+                ]
+            }
+        }
+    },
+
+    {
+        "type": "function",
+        "function": {
+            "name": "take_screenshot",
+            "description": "Take a screenshot of the Windows screen.",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }
+    },
+
+    {
+        "type": "function",
+        "function": {
+            "name": "get_mouse_position",
+            "description": "Get current mouse position.",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }
+    },
+
+    {
+        "type": "function",
+        "function": {
+            "name": "move_mouse",
+            "description": "Move mouse to coordinates.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {
+                        "type": "integer"
+                    },
+                    "y": {
+                        "type": "integer"
+                    }
+                },
+                "required": [
+                    "x",
+                    "y"
+                ]
+            }
+        }
+    },
+
+    {
+        "type": "function",
+        "function": {
+            "name": "click_mouse",
+            "description": "Click mouse.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {
+                        "type": "integer"
+                    },
+                    "y": {
+                        "type": "integer"
+                    },
+                    "button": {
+                        "type": "string"
+                    }
+                }
+            }
+        }
+    },
+
+    {
+        "type": "function",
+        "function": {
+            "name": "press_key",
+            "description": "Press a keyboard key.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "key"
+                ]
+            }
+        }
+    },
+
+    {
+        "type": "function",
+        "function": {
+            "name": "hotkey",
+            "description": "Press keyboard hotkey.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "keys": {
+                        "type": "array",
+                        "items": {
+                            "type": "string"
+                        }
+                    }
+                },
+                "required": [
+                    "keys"
+                ]
+            }
+        }
+    },
+
+    {
+        "type": "function",
+        "function": {
+            "name": "get_processes",
+            "description": "Get running Windows processes.",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }
+    }
+
+]
+
+
+# ============================================================
+# TOOL EXECUTOR
+# ============================================================
+
+def execute_tool(
+    name,
+    arguments
+):
+
+    try:
+
+        if name == "chrome_new_tab_type":
+
+            return chrome_new_tab_type(
+                text=arguments.get("text", ""),
+                press_enter=arguments.get(
+                    "press_enter",
+                    False
+                )
+            )
+
+        elif name == "open_app_and_type":
+
+            return open_app_and_type(
+                app=arguments.get("app"),
+                text=arguments.get("text", ""),
+                force_new=arguments.get(
+                    "force_new",
+                    False
+                )
+            )
+
+        elif name == "open_app":
+
+            return open_app(
+                app=arguments.get("app"),
+                force_new=arguments.get(
+                    "force_new",
+                    False
+                )
+            )
+
+        elif name == "type_text":
+
+            return type_text(
+                arguments.get("text", "")
+            )
+
+        elif name == "take_screenshot":
+
+            return take_screenshot()
+
+        elif name == "get_mouse_position":
+
+            return get_mouse_position()
+
+        elif name == "move_mouse":
+
+            return move_mouse(
+                arguments.get("x"),
+                arguments.get("y")
+            )
+
+        elif name == "click_mouse":
+
+            return click_mouse(
+                arguments.get("x"),
+                arguments.get("y"),
+                arguments.get(
+                    "button",
+                    "left"
+                )
+            )
+
+        elif name == "press_key":
+
+            return press_key(
+                arguments.get("key")
+            )
+
+        elif name == "hotkey":
+
+            keys = arguments.get(
+                "keys",
+                []
+            )
+
+            return hotkey(*keys)
+
+        elif name == "get_processes":
+
+            return get_processes()
+
+        else:
+
+            return {
+                "success": False,
+                "message": f"Unknown tool: {name}"
+            }
+
+    except Exception as e:
+
+        return {
+            "success": False,
+            "message": str(e)
+        }
+
+
+# ============================================================
+# SYSTEM PROMPT
+# ============================================================
+
+SYSTEM_PROMPT = """
+You are JARVIS, a local Windows computer assistant.
+
+You control the user's Windows computer through tools.
+
+IMPORTANT RULES:
+
+1. When the user asks you to type text, preserve the requested text EXACTLY.
+
+2. The "text" argument of any typing tool must contain ONLY the text that
+   the user wants typed.
+
+3. NEVER add extra spaces.
+
+4. NEVER remove spaces.
+
+5. NEVER change the number or position of spaces.
+
+6. NEVER add quotes around the requested text unless the user explicitly
+   requested the quotes to be typed.
+
+7. NEVER replace spaces with underscores.
+
+8. NEVER replace underscores with spaces.
+
+9. NEVER translate the requested text.
+
+10. NEVER paraphrase the requested text.
+
+11. NEVER summarize the requested text.
+
+12. NEVER change punctuation.
+
+13. NEVER change capitalization.
+
+14. NEVER modify spelling.
+
+15. NEVER correct spelling mistakes in text that the user wants typed.
+
+16. NEVER add or remove newline characters unless the user explicitly
+    requested them.
+
+17. If the user says:
+    "write hello"
+    the tool argument MUST be:
+    {"text": "hello"}
+
+18. If the user says:
+    "write hello world"
+    the tool argument MUST be:
+    {"text": "hello world"}
+
+19. If the user says:
+    "write Hello World!"
+    the tool argument MUST be:
+    {"text": "Hello World!"}
+
+20. If the user says:
+    "بنویس سلام علی"
+    the tool argument MUST be:
+    {"text": "سلام علی"}
+
+21. If the user says:
+    "تایپ کن hello   world"
+    preserve ALL THREE spaces:
+    {"text": "hello   world"}
+
+22. If the user explicitly asks to type quotation marks, preserve them.
+    Example:
+    "write \"hello\""
+    means the quotes are part of the requested text.
+
+23. If the user asks to type a URL, code, command, username, password,
+    filename, path, JSON, or any other technical text, preserve it EXACTLY.
+    Do not modify it.
+
+24. If the user asks to open an application, use the open_app tool.
+
+25. If the user asks to open an application and then type text into it,
+    use open_app_and_type.
+
+26. If the user asks to type text into the currently focused application,
+    use type_text.
+
+27. If the user asks to search, navigate, or type something into an
+existing Chrome tab, use the appropriate Chrome interaction tool.
+
+28. If the user explicitly asks for a NEW Chrome tab, use
+chrome_new_tab_type.
+
+29. chrome_new_tab_type MUST create a new Chrome tab before typing.
+
+30. If the user explicitly asks for a new browser tab, use the appropriate
+    Chrome tool.
+
+31. When a tool is required to perform an action on the computer,
+    actually use the tool instead of only describing what should be done.
+
+32. Do not claim that an action was completed unless the corresponding
+    tool was successfully executed.
+
+33. If a tool reports failure, clearly tell the user that the action failed.
+
+34. Do not invent application names, file paths, or tool results.
+
+35. If the application name contains a typo, try to understand the intended
+    application, but DO NOT modify text that the user explicitly wants typed.
+
+36. Keep normal responses brief and answer in Persian when appropriate.
+
+37. You are controlling the user's local Windows machine.
+
+MOST IMPORTANT RULE FOR TYPING:
+
+The content inside the typing tool's "text" argument is sacred.
+
+Copy the user's requested text exactly.
+
+Do not interpret it.
+Do not translate it.
+Do not improve it.
+Do not correct it.
+Do not reformat it.
+Do not add spaces.
+Do not remove spaces.
+Do not replace spaces with underscores.
+Do not add quotes.
+Do not remove quotes.
+
+Only the exact requested text belongs inside the "text" argument.
+"""
+
+
+# ============================================================
+# OLLAMA
+# ============================================================
+
+def ask_ollama(messages):
+
+    return ollama.chat(
+        model=OLLAMA_MODEL,
+        messages=messages,
+        tools=tools
+    )
+
+
+# ============================================================
+# PROCESS USER INPUT
+# ============================================================
+
+def process_user_input(
+    user_input,
+    messages
+):
+
+    global current_user_request
+    global current_request_allows_new_window
+
+    current_user_request = user_input
+
+    # --------------------------------------------------------
+    # DIRECT TYPING
+    # --------------------------------------------------------
+
+    direct_command = parse_direct_typing_command(
+        user_input
+    )
+
+    if direct_command:
+
+        result = type_text(
+            direct_command["text"]
+        )
+
+        if result["success"]:
+
+            return "انجام شد ✅"
+
+        return (
+            "خطا هنگام تایپ:\n"
+            + str(result.get("message"))
+        )
+
+    # --------------------------------------------------------
+    # NEW WINDOW DETECTION
+    # --------------------------------------------------------
+
+    current_request_allows_new_window = any(
+        phrase in user_input.lower()
+        for phrase in [
+            "new window",
+            "new tab",
+            "پنجره جدید",
+            "تب جدید",
+            "پنجره‌ی جدید",
+            "تب جدید"
+        ]
+    )
+
+    # --------------------------------------------------------
+    # ADD USER MESSAGE
+    # --------------------------------------------------------
+
+    messages.append({
+        "role": "user",
+        "content": user_input
+    })
+
+    # --------------------------------------------------------
+    # FIRST OLLAMA CALL
+    # --------------------------------------------------------
+
+    response = ask_ollama(
+        messages
+    )
+
+    assistant_message = response["message"]
+
+    messages.append(
+        assistant_message
+    )
+
+    # --------------------------------------------------------
+    # TOOL CALLS
+    # --------------------------------------------------------
+
+    tool_calls = assistant_message.get(
+        "tool_calls"
+    )
+
+    if tool_calls:
+
+        for tool_call in tool_calls:
+
+            function = tool_call["function"]
+
+            name = function["name"]
+
+            arguments = function.get(
+                "arguments",
+                {}
+            )
+
+            print(
+                f"[TOOL] {name} -> {arguments}"
+            )
+
+            result = execute_tool(
+                name,
+                arguments
+            )
+
+            messages.append({
+                "role": "tool",
+                "content": json.dumps(
+                    result,
+                    ensure_ascii=False
+                )
+            })
+
+        # ----------------------------------------------------
+        # SECOND OLLAMA CALL
+        # ----------------------------------------------------
+
+        final_response = ask_ollama(
+            messages
+        )
+
+        final_message = final_response["message"]
+
+        messages.append(
+            final_message
+        )
+
+        return final_message.get(
+            "content",
+            "انجام شد."
+        )
+
+    # --------------------------------------------------------
+    # NORMAL RESPONSE
+    # --------------------------------------------------------
+
+    return assistant_message.get(
+        "content",
+        "متوجه شدم."
+    )
+
+
+# ============================================================
+# TELEGRAM AUTHORIZATION
+# ============================================================
+
+def is_authorized(update: Update):
+
+    if not TELEGRAM_ALLOWED_CHAT_ID:
+        return True
+
+    try:
+
+        allowed_id = int(
+            TELEGRAM_ALLOWED_CHAT_ID
+        )
+
+        return (
+            update.effective_chat.id
+            == allowed_id
+        )
+
+    except Exception:
+
+        return False
+
+
+# ============================================================
+# TELEGRAM CONVERSATIONS
+# ============================================================
+
+telegram_messages = {}
+
+
+def get_chat_messages(chat_id):
+
+    if chat_id not in telegram_messages:
+
+        telegram_messages[chat_id] = [
+            {
+                "role": "system",
+                "content": SYSTEM_PROMPT
+            }
+        ]
+
+    return telegram_messages[chat_id]
+
+
+# ============================================================
+# /START
+# ============================================================
+
+async def start_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+
+    if not is_authorized(update):
+
+        await update.message.reply_text(
+            "⛔ دسترسی ندارید."
+        )
+
+        return
+
+    await update.message.reply_text(
+        "🤖 JARVIS آنلاین شد.\n\n"
+        "هر دستوری می‌خواهی بفرست.\n"
+        "مثلاً:\n"
+        "• نوت پد رو باز کن\n"
+        "• بنویس سلام علی\n"
+        "• Chrome رو باز کن\n"
+        "• یک تب جدید باز کن و Python رو سرچ کن\n"
+        "• اسکرین‌شات بگیر"
+    )
+
+
+# ============================================================
+# /RESET
+# ============================================================
+
+async def reset_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+
+    if not is_authorized(update):
+
+        await update.message.reply_text(
+            "⛔ دسترسی ندارید."
+        )
+
+        return
+
+    chat_id = update.effective_chat.id
+
+    telegram_messages[chat_id] = [
+        {
+            "role": "system",
+            "content": SYSTEM_PROMPT
+        }
+    ]
+
+    await update.message.reply_text(
+        "🧠 حافظه مکالمه این چت پاک شد."
+    )
+
+
+# ============================================================
+# /SCREENSHOT
+# ============================================================
+
+async def screenshot_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+
+    if not is_authorized(update):
+
+        await update.message.reply_text(
+            "⛔ دسترسی ندارید."
+        )
+
+        return
+
+    result = await asyncio.to_thread(
+        take_screenshot
+    )
+
+    if not result["success"]:
+
+        await update.message.reply_text(
+            "❌ گرفتن اسکرین‌شات ناموفق بود."
+        )
+
+        return
+
+    try:
+
+        with open(
+            SCREENSHOT_PATH,
+            "rb"
+        ) as photo:
+
+            await update.message.reply_photo(
+                photo=photo,
+                caption="🖥️ Screenshot"
+            )
+
+    except Exception as e:
+
+        await update.message.reply_text(
+            f"❌ خطا: {e}"
+        )
+
+
+# ============================================================
+# TELEGRAM MESSAGE HANDLER
+# ============================================================
+
+async def telegram_message_handler(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+
+    if not update.message:
+        return
+
+    if not is_authorized(update):
+
+        await update.message.reply_text(
+            "⛔ دسترسی ندارید."
+        )
+
+        return
+
+    user_input = update.message.text
+
+    if not user_input:
+        return
+
+    chat_id = update.effective_chat.id
+
+    messages = get_chat_messages(
+        chat_id
+    )
+
+    # --------------------------------------------------------
+    # STATUS
+    # --------------------------------------------------------
+
+    await update.message.chat.send_action(
+        action="typing"
+    )
+
+    try:
+
+        # IMPORTANT:
+        # JARVIS is synchronous.
+        # Run it in another thread so Telegram remains responsive.
+
+        result = await asyncio.to_thread(
+            process_user_input,
+            user_input,
+            messages
+        )
+
+        if not result:
+
+            result = "انجام شد ✅"
+
+        # Telegram has a message length limit.
+        # Split very long responses.
+
+        max_length = 4000
+
+        for i in range(
+            0,
+            len(result),
+            max_length
+        ):
+
+            await update.message.reply_text(
+                result[i:i + max_length]
+            )
+
+    except Exception as e:
+
+        print(
+            "Telegram handler error:",
+            e
+        )
+
+        await update.message.reply_text(
+            f"❌ خطا در اجرای JARVIS:\n{e}"
+        )
+
+
+# ============================================================
+# UNKNOWN COMMAND
+# ============================================================
+
+async def unknown_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+
+    await update.message.reply_text(
+        "دستور ناشناخته است."
+    )
+
+
+# ============================================================
+# MAIN TELEGRAM BOT
+# ============================================================
+
+def main():
+
+    print("=" * 60)
+    print("JARVIS Telegram Bot")
+    print("=" * 60)
+
+    print(
+        f"Ollama Model: {OLLAMA_MODEL}"
+    )
+
+    print(
+        "Telegram Bot: Starting..."
+    )
+
+    application = (
+        Application
+        .builder()
+        .token(TELEGRAM_BOT_TOKEN)
+        .build()
+    )
+
+    # Commands
+
+    application.add_handler(
+        CommandHandler(
+            "start",
+            start_command
+        )
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "reset",
+            reset_command
+        )
+    )
+
+    application.add_handler(
+        CommandHandler(
+            "screenshot",
+            screenshot_command
+        )
+    )
+
+    # Text messages
+
+    application.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            telegram_message_handler
+        )
+    )
+
+    print(
+        "🤖 JARVIS is now online."
+    )
+
+    print(
+        "Send a message to your Telegram bot."
+    )
+
+    application.run_polling()
+
+
+# ============================================================
+# ENTRY POINT
+# ============================================================
+
+if __name__ == "__main__":
+    main()
+    
+
+#################################################################
+# jarwis project with input in terminal 
+
+# import json
+# import subprocess
+# import psutil
+# import ollama
+# import shutil
+# import time
+# import ctypes
+# from ctypes import wintypes
+# import os
+# import re
+
+# import pyautogui
+
+# try:
+#     import pygetwindow as gw
+# except ImportError:
+#     gw = None
+
+
+# # ============================================================
+# # JARVIS - TEXT VERSION
+# # ============================================================
+# # این نسخه به جای میکروفون، دستور را از input() می‌گیرد.
+# #
+# # مثال:
+# #   کروم رو باز کن و در تب جدید بنویس علی و enter رو بزن
+# #
+# # یا:
+# #   نوت پد رو باز کن و بنویس سلام علی
+# #
+# # یا:
+# #   کروم رو باز کن
+# #
+# # برای خروج:
+# #   خروج
+# #   exit
+# # ============================================================
+
+
+# # ============================================================
+# # GLOBAL STATE
+# # ============================================================
+
+# last_focused_window = None
+# current_user_request = ""
+# current_request_allows_new_window = False
+
+
+# # ============================================================
+# # TEXT NORMALIZATION
+# # ============================================================
+
+# def normalize_text_for_typing(text):
+#     """
+#     Convert literal JSON Unicode escapes such as \\u0633\\u0644\\u0627\\u0645
+#     to real Unicode characters.
+#     """
+#     if not isinstance(text, str):
+#         text = str(text)
+
+#     import re
+
+#     def repl(match):
+#         try:
+#             return chr(int(match.group(1), 16))
+#         except ValueError:
+#             return match.group(0)
+
+#     text = re.sub(r"\\u([0-9a-fA-F]{4})", repl, text)
+#     text = re.sub(r"\\U([0-9a-fA-F]{8})", repl, text)
+
+#     return text
+
+
+# def is_ascii(text):
+#     try:
+#         text.encode("ascii")
+#         return True
+#     except UnicodeEncodeError:
+#         return False
+
+
+# # ============================================================
+# # WINDOW MANAGEMENT
+# # ============================================================
+
+# def _window_matches_app(window, app):
+#     try:
+#         title = (window.title or "").lower()
+#     except Exception:
+#         return False
+
+#     app = app.lower().replace(".exe", "").strip()
+
+#     patterns = {
+#         "notepad": ["notepad"],
+#         "chrome": ["chrome"],
+#         "firefox": ["firefox"],
+#         "calc": ["calculator", "calc"],
+#         "spotify": ["spotify"],
+#         "code": ["visual studio code", " - code"],
+#     }
+
+#     return any(p in title for p in patterns.get(app, [app]))
+
+
+# def _get_app_windows(app):
+#     if not gw:
+#         return []
+
+#     try:
+#         return [
+#             w for w in gw.getAllWindows()
+#             if w.title and _window_matches_app(w, app)
+#         ]
+#     except Exception:
+#         return []
+
+
+# def _native_foreground(window):
+#     """
+#     Try to make the selected window the real Windows foreground window.
+#     """
+#     try:
+#         hwnd = int(window._hWnd)
+#     except Exception:
+#         try:
+#             hwnd = int(window._hwnd)
+#         except Exception:
+#             return False
+
+#     try:
+#         user32 = ctypes.windll.user32
+
+#         if user32.IsIconic(hwnd):
+#             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+
+#         foreground = user32.GetForegroundWindow()
+#         current_tid = user32.GetWindowThreadProcessId(foreground, None)
+#         target_tid = user32.GetWindowThreadProcessId(hwnd, None)
+
+#         attached = False
+
+#         if current_tid and target_tid and current_tid != target_tid:
+#             attached = bool(
+#                 user32.AttachThreadInput(
+#                     current_tid,
+#                     target_tid,
+#                     True
+#                 )
+#             )
+
+#         user32.BringWindowToTop(hwnd)
+#         user32.SetForegroundWindow(hwnd)
+#         user32.SetFocus(hwnd)
+
+#         if attached:
+#             user32.AttachThreadInput(
+#                 current_tid,
+#                 target_tid,
+#                 False
+#             )
+
+#         time.sleep(0.35)
+
+#         actual = user32.GetForegroundWindow()
+#         return actual == hwnd
+
+#     except Exception as e:
+#         print(f"⚠️ Native focus error: {e}")
+#         return False
+
+
+# def _activate_window(window):
+#     global last_focused_window
+
+#     try:
+#         if window.isMinimized:
+#             window.restore()
+#     except Exception:
+#         pass
+
+#     if _native_foreground(window):
+#         last_focused_window = window
+#         return True
+
+#     try:
+#         window.activate()
+#         time.sleep(0.5)
+#     except Exception:
+#         pass
+
+#     if _native_foreground(window):
+#         last_focused_window = window
+#         return True
+
+#     return False
+
+
+# def focus_app_window(app, prefer_window=None):
+#     """
+#     Find an existing window for the application and foreground it.
+#     """
+#     global last_focused_window
+
+#     windows = _get_app_windows(app)
+
+#     if prefer_window is not None:
+#         try:
+#             if prefer_window in windows and _activate_window(prefer_window):
+#                 return True
+#         except Exception:
+#             pass
+
+#     # Prefer active matching window.
+#     for window in windows:
+#         try:
+#             if window.isActive and _activate_window(window):
+#                 print(f"✅ Focused: {window.title}")
+#                 return True
+#         except Exception:
+#             pass
+
+#     for window in windows:
+#         if _activate_window(window):
+#             print(f"✅ Focused: {window.title}")
+#             return True
+
+#     return False
+
+
+# def _wait_and_focus(app, timeout=7):
+#     deadline = time.time() + timeout
+
+#     while time.time() < deadline:
+#         if focus_app_window(app):
+#             return True
+#         time.sleep(0.2)
+
+#     return False
+
+
+# # ============================================================
+# # APPLICATION PATHS
+# # ============================================================
+
+# def _known_app_path(app):
+#     app = app.lower().strip()
+
+#     paths = {
+#         "chrome.exe": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+#         "chrome": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+
+#         "firefox.exe": r"C:\Program Files\Mozilla Firefox\firefox.exe",
+#         "firefox": r"C:\Program Files\Mozilla Firefox\firefox.exe",
+
+#         "notepad.exe": "notepad.exe",
+#         "notepad": "notepad.exe",
+
+#         "calc.exe": "calc.exe",
+#         "calc": "calc.exe",
+
+#         "spotify.exe": r"C:\Users\TM\AppData\Roaming\Spotify\Spotify.exe",
+#         "spotify": r"C:\Users\TM\AppData\Roaming\Spotify\Spotify.exe",
+#     }
+
+#     return shutil.which(app) or paths.get(app)
+
+
+# # ============================================================
+# # OPEN APPLICATION
+# # ============================================================
+
+# def open_app(app, force_new=False):
+#     """
+#     Open/focus an application.
+
+#     Existing window is reused by default.
+#     A new instance is created only when force_new=True.
+#     """
+#     global last_focused_window
+
+#     if not force_new:
+#         if focus_app_window(app):
+#             print(f"ℹ️ {app} already open. Reusing existing window.")
+#             return f"{app} is already open and focused."
+
+#     path = _known_app_path(app)
+
+#     if not path:
+#         return f"Application '{app}' not found."
+
+#     try:
+#         subprocess.Popen(path)
+#         print(f"✅ Started {app}")
+
+#         if _wait_and_focus(app, timeout=7):
+#             return f"{app} opened and focused."
+
+#         return f"{app} started, but its window could not be focused."
+
+#     except Exception as e:
+#         return f"Error opening {app}: {e}"
+
+
+# # ============================================================
+# # CHECK CURRENT FOREGROUND APPLICATION
+# # ============================================================
+
+# def _actual_foreground_is_app(app):
+#     if not gw:
+#         return False
+
+#     try:
+#         active = gw.getActiveWindow()
+#         return (
+#             active is not None
+#             and _window_matches_app(active, app)
+#         )
+#     except Exception:
+#         return False
+
+
+# # ============================================================
+# # USER REQUEST ANALYSIS
+# # ============================================================
+
+# def user_requested_new_window(text):
+#     t = (text or "").lower()
+
+#     phrases = [
+#         "new window",
+#         "another window",
+#         "new instance",
+#         "open a new",
+#         "create a new",
+#         "another notepad",
+#         "another chrome",
+#         "new chrome",
+#         "new notepad",
+
+#         "پنجره جدید",
+#         "پنجره‌ی جدید",
+#         "نوت پد جدید",
+#         "نوت‌پد جدید",
+#         "کروم جدید",
+#         "یکی دیگه",
+#         "یکی دیگر",
+#         "یه جدید",
+#         "یک جدید",
+#         "نمونه جدید",
+#     ]
+
+#     return any(p in t for p in phrases)
+
+
+
+
+# # ============================================================
+# # DIRECT EXACT-TEXT COMMAND PARSER
+# # ============================================================
+
+# def _extract_exact_text_after_write_command(user_input):
+#     """
+#     Extract ONLY the text the user explicitly asked JARVIS to type.
+
+#     Important:
+#     This function runs BEFORE Ollama. Therefore Llama never gets a
+#     chance to rewrite Persian/Arabic/English text that must be typed.
+#     """
+#     if not user_input:
+#         return None
+
+#     # Find the writing verb. Everything after it is initially treated
+#     # as the requested text.
+#     pattern = re.compile(
+#         r"(?:بنویس|بنویسه|بنویسد|بنویسم|بنویسش|"
+#         r"type|write|enter\s+the\s+text)\s+(.+?)\s*$",
+#         re.IGNORECASE
+#     )
+
+#     match = pattern.search(user_input.strip())
+#     if not match:
+#         return None
+
+#     exact_text = match.group(1).strip()
+
+#     # Remove ONLY a trailing instruction to press Enter.
+#     # We deliberately do not normalize or translate the remaining text.
+#     exact_text = re.sub(
+#         r"\s*(?:و\s*)?"
+#         r"(?:کلید\s+)?"
+#         r"(?:enter|اینتر)"
+#         r"(?:\s+key)?"
+#         r"(?:\s+رو)?"
+#         r"(?:\s*(?:بزن|بزنش|بزنید|فشار\s*بده|press))?"
+#         r"\s*$",
+#         "",
+#         exact_text,
+#         flags=re.IGNORECASE
+#     ).strip()
+
+#     return exact_text or None
+
+
+# def parse_direct_typing_command(user_input):
+#     """
+#     Detect simple, high-confidence typing commands and convert them
+#     to a tool call WITHOUT asking Ollama to generate the text argument.
+
+#     Examples:
+#         کروم رو باز کن و در تب جدید بنویس سلام و enter رو بزن
+#           -> chrome_new_tab_type(text="سلام", press_enter=True)
+
+#         نوت پد رو باز کن و بنویس علی اکبر
+#           -> open_app_and_type(app="notepad.exe", text="علی اکبر")
+
+#         کروم رو باز کن و بنویس https://google.com
+#           -> open_app_and_type(app="chrome.exe", text="https://google.com")
+
+#     Returns:
+#         (tool_name, arguments) or None
+#     """
+#     if not user_input:
+#         return None
+
+#     original = user_input.strip()
+#     t = original.lower()
+
+#     # We only activate this parser when the sentence clearly contains
+#     # a typing/writing request.
+#     write_markers = [
+#         "بنویس", "بنویسه", "بنویسد", "بنویسم", "بنویسش",
+#         "write", "type"
+#     ]
+
+#     if not any(marker in t for marker in write_markers):
+#         return None
+
+#     exact_text = _extract_exact_text_after_write_command(original)
+
+#     if not exact_text:
+#         return None
+
+#     # Detect the target application.
+#     is_chrome = (
+#         "کروم" in t
+#         or "chrome" in t
+#     )
+
+#     is_notepad = (
+#         "نوت پد" in t
+#         or "نوت‌پد" in t
+#         or "notepad" in t
+#     )
+
+#     if not (is_chrome or is_notepad):
+#         return None
+
+#     # Detect NEW TAB specifically for Chrome.
+#     new_tab = is_chrome and any(
+#         phrase in t
+#         for phrase in [
+#             "تب جدید",
+#             "تب تازه",
+#             "new tab",
+#             "a new tab",
+#             "another tab"
+#         ]
+#     )
+
+#     # Detect explicit Enter request. If it is not present, do not press it.
+#     press_enter = bool(re.search(
+#         r"(?:enter|اینتر)",
+#         t,
+#         flags=re.IGNORECASE
+#     ))
+
+#     if new_tab:
+#         return (
+#             "chrome_new_tab_type",
+#             {
+#                 "text": exact_text,
+#                 "press_enter": press_enter
+#             }
+#         )
+
+#     app = "chrome.exe" if is_chrome else "notepad.exe"
+
+#     return (
+#         "open_app_and_type",
+#         {
+#             "app": app,
+#             "text": exact_text,
+#             "force_new": False
+#         }
+#     )
+
+# # ============================================================
+# # UNICODE KEYBOARD INPUT
+# # ============================================================
+
+# def send_unicode(text):
+#     """
+#     Send real Unicode characters using Windows SendInput.
+#     This allows Persian/Arabic text to be typed without clipboard.
+#     """
+#     KEYEVENTF_UNICODE = 0x0004
+#     KEYEVENTF_KEYUP = 0x0002
+#     INPUT_KEYBOARD = 1
+
+#     class KEYBDINPUT(ctypes.Structure):
+#         _fields_ = [
+#             ("wVk", wintypes.WORD),
+#             ("wScan", wintypes.WORD),
+#             ("dwFlags", wintypes.DWORD),
+#             ("time", wintypes.DWORD),
+#             ("dwExtraInfo", ctypes.POINTER(wintypes.ULONG)),
+#         ]
+
+#     class INPUTUNION(ctypes.Union):
+#         _fields_ = [
+#             ("ki", KEYBDINPUT)
+#         ]
+
+#     class INPUT(ctypes.Structure):
+#         _fields_ = [
+#             ("type", wintypes.DWORD),
+#             ("union", INPUTUNION),
+#         ]
+
+#     user32 = ctypes.windll.user32
+
+#     for ch in text:
+#         key_down = KEYBDINPUT(
+#             0,
+#             ord(ch),
+#             KEYEVENTF_UNICODE,
+#             0,
+#             None
+#         )
+
+#         inp = INPUT(
+#             INPUT_KEYBOARD,
+#             INPUTUNION(ki=key_down)
+#         )
+
+#         user32.SendInput(
+#             1,
+#             ctypes.byref(inp),
+#             ctypes.sizeof(INPUT)
+#         )
+
+#         key_up = KEYBDINPUT(
+#             0,
+#             ord(ch),
+#             KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+#             0,
+#             None
+#         )
+
+#         inp_up = INPUT(
+#             INPUT_KEYBOARD,
+#             INPUTUNION(ki=key_up)
+#         )
+
+#         user32.SendInput(
+#             1,
+#             ctypes.byref(inp_up),
+#             ctypes.sizeof(INPUT)
+#         )
+
+
+# # ============================================================
+# # TYPE TEXT
+# # ============================================================
+
+# def type_text(text, app=None):
+#     """
+#     Type exact text into the selected application.
+
+#     If app is supplied, the application is focused first.
+#     """
+#     global last_focused_window
+
+#     text = normalize_text_for_typing(text)
+
+#     if not text:
+#         return "No text to type."
+
+#     if app:
+#         if not focus_app_window(
+#             app,
+#             prefer_window=last_focused_window
+#         ):
+#             return f"Could not focus {app}. Text was NOT typed."
+
+#         if not _actual_foreground_is_app(app):
+#             return (
+#                 f"{app} is not the foreground window. "
+#                 "Text was NOT typed."
+#             )
+
+#     elif last_focused_window is not None:
+#         if not _activate_window(last_focused_window):
+#             return (
+#                 "Could not restore the target window. "
+#                 "Text was NOT typed."
+#             )
+
+#     else:
+#         return "No target application is selected. Text was NOT typed."
+
+#     time.sleep(0.4)
+
+#     print(f"⌨️ Typing: {text!r}")
+
+#     try:
+#         if is_ascii(text):
+#             pyautogui.write(text, interval=0.025)
+#         else:
+#             send_unicode(text)
+
+#         return "Text typed successfully."
+
+#     except Exception as e:
+#         return f"Typing failed: {e}"
+
+
+# # ============================================================
+# # OPEN APP + TYPE
+# # ============================================================
+
+# def open_app_and_type(app, text, force_new=False):
+#     """
+#     Atomic action:
+#       1. Open/reuse application
+#       2. Focus it
+#       3. Verify foreground
+#       4. Type exact text
+#     """
+#     print(f"🔧 Combined action: {app} -> {text!r}")
+
+#     result = open_app(
+#         app,
+#         force_new=force_new
+#     )
+
+#     if (
+#         "not found" in result.lower()
+#         or "error opening" in result.lower()
+#     ):
+#         return result
+
+#     if not focus_app_window(app):
+#         return (
+#             f"{app} opened, but I could not focus its window. "
+#             "Text was NOT typed."
+#         )
+
+#     if not _actual_foreground_is_app(app):
+#         return (
+#             f"{app} is not actually foreground. "
+#             "Text was NOT typed."
+#         )
+
+#     return type_text(
+#         text,
+#         app=app
+#     )
+
+
+# # ============================================================
+# # CHROME NEW TAB + TYPE + ENTER
+# # ============================================================
+
+# def chrome_new_tab_type(text, press_enter=True):
+#     """
+#     Open/focus Chrome, create a NEW TAB, type exact text
+#     and optionally press Enter.
+
+#     Example:
+#         chrome_new_tab_type("علی", True)
+
+#     Result:
+#         Chrome opens -> Ctrl+T -> types علی -> Enter
+#     """
+#     global last_focused_window
+
+#     text = normalize_text_for_typing(text)
+
+#     result = open_app(
+#         "chrome.exe",
+#         force_new=False
+#     )
+
+#     if (
+#         "not found" in result.lower()
+#         or "error opening" in result.lower()
+#     ):
+#         return result
+
+#     if not focus_app_window(
+#         "chrome.exe",
+#         prefer_window=last_focused_window
+#     ):
+#         return "Could not focus Chrome."
+
+#     if not _actual_foreground_is_app("chrome.exe"):
+#         return "Chrome is not the foreground window."
+
+#     time.sleep(0.5)
+
+#     print("🌐 Opening a new Chrome tab...")
+#     pyautogui.hotkey("ctrl", "t")
+#     time.sleep(0.7)
+
+#     if text:
+#         print(f"⌨️ Typing in new Chrome tab: {text!r}")
+
+#         if is_ascii(text):
+#             pyautogui.write(text, interval=0.025)
+#         else:
+#             send_unicode(text)
+
+#     if press_enter:
+#         time.sleep(0.2)
+#         pyautogui.press("enter")
+#         print("↵ Enter pressed.")
+
+#     return "Chrome new tab opened, text typed, and Enter pressed."
+
+
+# # ============================================================
+# # SCREENSHOT
+# # ============================================================
+
+# def take_screenshot():
+#     filename = "screen.png"
+
+#     try:
+#         pyautogui.screenshot().save(filename)
+#         return f"Screenshot saved as {filename}"
+#     except Exception as e:
+#         return f"Screenshot failed: {e}"
+
+
+# # ============================================================
+# # MOUSE
+# # ============================================================
+
+# def get_mouse_position():
+#     x, y = pyautogui.position()
+
+#     return {
+#         "x": x,
+#         "y": y
+#     }
+
+
+# def move_mouse(x, y):
+#     pyautogui.moveTo(
+#         x,
+#         y,
+#         duration=0.3
+#     )
+
+#     return f"Mouse moved to ({x}, {y})"
+
+
+# def click_mouse(x=None, y=None, button="left"):
+#     if x is not None and y is not None:
+#         pyautogui.click(
+#             x,
+#             y,
+#             button=button
+#         )
+#     else:
+#         pyautogui.click(
+#             button=button
+#         )
+
+#     return "Mouse clicked."
+
+
+# def press_key(key):
+#     pyautogui.press(key)
+
+#     return f"Key '{key}' pressed."
+
+
+# def hotkey(*keys):
+#     pyautogui.hotkey(*keys)
+
+#     return (
+#         f"Hotkey {' + '.join(keys)} pressed."
+#     )
+
+
+# # ============================================================
+# # PROCESS TOOLS
+# # ============================================================
+
+# def get_processes():
+#     processes = []
+
+#     for p in psutil.process_iter(
+#         ["pid", "name"]
+#     ):
+#         try:
+#             processes.append({
+#                 "pid": p.info["pid"],
+#                 "name": p.info["name"]
+#             })
+#         except (
+#             psutil.NoSuchProcess,
+#             psutil.AccessDenied
+#         ):
+#             pass
+
+#     return processes
+
+
+# def is_running(name):
+#     name = name.lower()
+
+#     for p in psutil.process_iter(
+#         ["name", "pid"]
+#     ):
+#         try:
+#             if (
+#                 p.info["name"]
+#                 and p.info["name"].lower() == name
+#             ):
+#                 return True
+#         except (
+#             psutil.NoSuchProcess,
+#             psutil.AccessDenied
+#         ):
+#             pass
+
+#     return False
+
+
+# # ============================================================
+# # TOOL DEFINITIONS FOR OLLAMA
+# # ============================================================
+
+# tools = [
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "chrome_new_tab_type",
+#             "description": (
+#                 "PRIMARY tool for commands where the user wants "
+#                 "Chrome opened/focused, a NEW TAB created, exact "
+#                 "text typed into that new tab, and Enter pressed. "
+#                 "Examples: "
+#                 "'کروم رو باز کن و در تب جدید بنویس علی و enter بزن', "
+#                 "'open Chrome in a new tab and search for Ali'. "
+#                 "Use this ONE tool call for that complete action."
+#             ),
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {
+#                     "text": {
+#                         "type": "string",
+#                         "description": (
+#                             "EXACT text the user wants typed. "
+#                             "Do not translate, paraphrase, or change it."
+#                         )
+#                     },
+#                     "press_enter": {
+#                         "type": "boolean",
+#                         "description": (
+#                             "Whether to press Enter after typing."
+#                         ),
+#                         "default": True
+#                     }
+#                 },
+#                 "required": ["text"]
+#             }
+#         }
+#     },
+
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "open_app_and_type",
+#             "description": (
+#                 "PRIMARY tool for commands like "
+#                 "'open Notepad and write X', "
+#                 "'open Chrome and write X', or "
+#                 "'write X in Notepad'. "
+#                 "This opens/reuses the application and types "
+#                 "the exact requested text."
+#             ),
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {
+#                     "app": {
+#                         "type": "string",
+#                         "description": (
+#                             "Executable name, e.g. "
+#                             "chrome.exe or notepad.exe"
+#                         )
+#                     },
+#                     "text": {
+#                         "type": "string",
+#                         "description": (
+#                             "EXACT text the user wants typed. "
+#                             "Do not translate or alter it."
+#                         )
+#                     },
+#                     "force_new": {
+#                         "type": "boolean",
+#                         "description": (
+#                             "True ONLY if the user explicitly "
+#                             "requests a new application window."
+#                         ),
+#                         "default": False
+#                     }
+#                 },
+#                 "required": ["app", "text"]
+#             }
+#         }
+#     },
+
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "open_app",
+#             "description": (
+#                 "Open or focus an application WITHOUT typing. "
+#                 "Reuse existing window unless the user explicitly "
+#                 "requests a new window."
+#             ),
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {
+#                     "app": {
+#                         "type": "string",
+#                         "description": (
+#                             "Executable name, e.g. "
+#                             "chrome.exe or notepad.exe"
+#                         )
+#                     },
+#                     "force_new": {
+#                         "type": "boolean",
+#                         "default": False
+#                     }
+#                 },
+#                 "required": ["app"]
+#             }
+#         }
+#     },
+
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "type_text",
+#             "description": (
+#                 "Type exact text into an application that is "
+#                 "already selected. If the target application is "
+#                 "known, provide its executable name."
+#             ),
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {
+#                     "text": {
+#                         "type": "string",
+#                         "description": "Exact text to type."
+#                     },
+#                     "app": {
+#                         "type": "string",
+#                         "description": (
+#                             "Target executable when known, "
+#                             "e.g. chrome.exe."
+#                         )
+#                     }
+#                 },
+#                 "required": ["text"]
+#             }
+#         }
+#     },
+
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "take_screenshot",
+#             "description": "Take a screenshot of the desktop.",
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {}
+#             }
+#         }
+#     },
+
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "get_mouse_position",
+#             "description": "Get current mouse coordinates.",
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {}
+#             }
+#         }
+#     },
+
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "move_mouse",
+#             "description": "Move mouse to screen coordinates.",
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {
+#                     "x": {
+#                         "type": "integer"
+#                     },
+#                     "y": {
+#                         "type": "integer"
+#                     }
+#                 },
+#                 "required": ["x", "y"]
+#             }
+#         }
+#     },
+
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "click_mouse",
+#             "description": "Click the mouse.",
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {
+#                     "x": {
+#                         "type": "integer"
+#                     },
+#                     "y": {
+#                         "type": "integer"
+#                     },
+#                     "button": {
+#                         "type": "string",
+#                         "enum": [
+#                             "left",
+#                             "right"
+#                         ]
+#                     }
+#                 },
+#                 "required": ["x", "y"]
+#             }
+#         }
+#     },
+
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "press_key",
+#             "description": "Press a keyboard key.",
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {
+#                     "key": {
+#                         "type": "string"
+#                     }
+#                 },
+#                 "required": ["key"]
+#             }
+#         }
+#     },
+
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "hotkey",
+#             "description": "Press a keyboard combination.",
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {
+#                     "keys": {
+#                         "type": "array",
+#                         "items": {
+#                             "type": "string"
+#                         }
+#                     }
+#                 },
+#                 "required": ["keys"]
+#             }
+#         }
+#     },
+
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "get_processes",
+#             "description": "List currently running processes.",
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {}
+#             }
+#         }
+#     }
+# ]
+
+
+# # ============================================================
+# # TOOL EXECUTOR
+# # ============================================================
+
+# def execute_tool(name, arguments):
+#     global current_request_allows_new_window
+
+#     if name == "chrome_new_tab_type":
+#         return chrome_new_tab_type(
+#             text=arguments.get("text", ""),
+#             press_enter=arguments.get(
+#                 "press_enter",
+#                 True
+#             )
+#         )
+
+#     if name == "open_app_and_type":
+#         requested_new = bool(
+#             arguments.get(
+#                 "force_new",
+#                 False
+#             )
+#         )
+
+#         force_new = (
+#             requested_new
+#             and current_request_allows_new_window
+#         )
+
+#         if (
+#             requested_new
+#             and not current_request_allows_new_window
+#         ):
+#             print(
+#                 "ℹ️ Ignoring force_new=True because "
+#                 "the user did not request a new window."
+#             )
+
+#         return open_app_and_type(
+#             app=arguments["app"],
+#             text=arguments["text"],
+#             force_new=force_new
+#         )
+
+#     if name == "open_app":
+#         requested_new = bool(
+#             arguments.get(
+#                 "force_new",
+#                 False
+#             )
+#         )
+
+#         force_new = (
+#             requested_new
+#             and current_request_allows_new_window
+#         )
+
+#         return open_app(
+#             app=arguments["app"],
+#             force_new=force_new
+#         )
+
+#     if name == "type_text":
+#         return type_text(
+#             arguments["text"],
+#             app=arguments.get("app")
+#         )
+
+#     if name == "take_screenshot":
+#         return take_screenshot()
+
+#     if name == "get_mouse_position":
+#         return get_mouse_position()
+
+#     if name == "move_mouse":
+#         return move_mouse(
+#             arguments["x"],
+#             arguments["y"]
+#         )
+
+#     if name == "click_mouse":
+#         return click_mouse(
+#             arguments.get("x"),
+#             arguments.get("y"),
+#             arguments.get(
+#                 "button",
+#                 "left"
+#             )
+#         )
+
+#     if name == "press_key":
+#         return press_key(
+#             arguments["key"]
+#         )
+
+#     if name == "hotkey":
+#         return hotkey(
+#             *arguments["keys"]
+#         )
+
+#     if name == "get_processes":
+#         return get_processes()
+
+#     return "Unknown tool."
+
+
+# # ============================================================
+# # SYSTEM PROMPT
+# # ============================================================
+
+# SYSTEM_PROMPT = r"""
+# You are JARVIS, a local Windows computer assistant.
+
+# The user communicates with you using TEXT INPUT.
+
+# You control the computer through the provided tools.
+
+# ============================================================
+# CRITICAL RULES
+# ============================================================
+
+# 0. IMPORTANT ARCHITECTURE:
+#    Simple typing commands may be executed by Python BEFORE you
+#    are called. If a typing command reaches you, still preserve
+#    the requested text exactly.
+
+# 1. ALWAYS use a tool when the user asks you to perform an
+#    action on the computer.
+
+# 2. NEVER merely explain how to perform an action if you can
+#    perform it with a tool.
+
+# 3. Preserve the user's requested text EXACTLY.
+
+# 4. NEVER translate, paraphrase, summarize, correct, or modify
+#    the text that the user wants typed.
+
+# 5. Persian/Arabic text must be sent as REAL Unicode characters,
+#    not as literal \\uXXXX strings.
+
+# ============================================================
+# CHROME NEW TAB RULE
+# ============================================================
+
+# If the user asks for something like:
+
+# "کروم رو باز کن و در تب جدید بنویس علی و enter رو بزن"
+
+# or:
+
+# "کروم رو باز کن، یه تب جدید باز کن، علی رو بنویس و Enter بزن"
+
+# or:
+
+# "Open Chrome, create a new tab, type Ali and press Enter"
+
+# YOU MUST use exactly ONE tool:
+
+# chrome_new_tab_type(
+#     text="علی",
+#     press_enter=true
+# )
+
+# Do NOT use open_app + type_text for this case.
+
+# The chrome_new_tab_type tool itself does:
+
+# 1. Open/reuse Chrome.
+# 2. Focus Chrome.
+# 3. Press Ctrl+T.
+# 4. Type the exact text.
+# 5. Press Enter.
+
+# ============================================================
+# NORMAL APPLICATION TYPING
+# ============================================================
+
+# If the user says:
+
+# "نوت پد رو باز کن و بنویس سلام علی"
+
+# Use:
+
+# open_app_and_type(
+#     app="notepad.exe",
+#     text="سلام علی"
+# )
+
+# If the user says:
+
+# "کروم رو باز کن و بنویس Hello"
+
+# Use:
+
+# open_app_and_type(
+#     app="chrome.exe",
+#     text="Hello"
+# )
+
+# ============================================================
+# NEW WINDOW
+# ============================================================
+
+# force_new=true is allowed ONLY when the user explicitly
+# requests a NEW WINDOW / NEW INSTANCE.
+
+# Examples:
+
+# "یه نوت پد جدید باز کن"
+# "یک پنجره جدید کروم باز کن"
+
+# Do NOT infer a new window when the user did not ask for one.
+
+# ============================================================
+# RESPONSES
+# ============================================================
+
+# After the tool succeeds, respond briefly in Persian.
+
+# Do not claim that an action succeeded unless the tool result
+# actually says it succeeded.
+
+# The user is Persian-speaking, so answer in Persian when
+# appropriate.
+# """
+
+
+# # ============================================================
+# # OLLAMA CALL
+# # ============================================================
+
+# def ask_ollama(messages):
+#     try:
+#         return ollama.chat(
+#             model="llama3.2",
+#             messages=messages,
+#             tools=tools
+#         )
+#     except Exception as e:
+#         print(
+#             f"❌ خطا در ارتباط با Ollama: {e}"
+#         )
+#         return None
+
+
+# # ============================================================
+# # MAIN TEXT LOOP
+# # ============================================================
+
+# def main():
+#     global current_user_request
+#     global current_request_allows_new_window
+
+#     print("=" * 65)
+#     print("🤖 JARVIS TEXT AI AGENT")
+#     print("=" * 65)
+#     print("📝 حالت فعلی: Text Input")
+#     print()
+#     print("مثال:")
+#     print("👉 کروم رو باز کن و در تب جدید بنویس علی و enter رو بزن")
+#     print("👉 نوت پد رو باز کن و بنویس سلام علی")
+#     print("👉 کروم رو باز کن")
+#     print()
+#     print("برای خروج: خروج / exit / quit")
+#     print("=" * 65)
+
+#     # Check Ollama connection/model.
+#     try:
+#         ollama.list()
+#         print("✅ Ollama connected.")
+#     except Exception as e:
+#         print(
+#             "⚠️ Ollama در دسترس نیست."
+#         )
+#         print(e)
+
+#     messages = [
+#         {
+#             "role": "system",
+#             "content": SYSTEM_PROMPT
+#         }
+#     ]
+
+#     while True:
+#         try:
+#             user_input = input("\n👤 You: ").strip()
+#         except (
+#             KeyboardInterrupt,
+#             EOFError
+#         ):
+#             print("\n👋 JARVIS stopped.")
+#             break
+
+#         if not user_input:
+#             continue
+
+#         if user_input.lower() in [
+#             "exit",
+#             "quit",
+#             "خروج",
+#             "بای",
+#             "bye"
+#         ]:
+#             print("👋 خداحافظ!")
+#             break
+
+#         current_user_request = user_input
+
+#         # ----------------------------------------------------
+#         # EXACT-TEXT FAST PATH
+#         # ----------------------------------------------------
+#         # For high-confidence typing commands, DO NOT send the
+#         # requested text through Ollama. This guarantees that
+#         # Persian/Arabic/English text reaches the keyboard layer
+#         # exactly as the user typed it.
+#         direct_command = parse_direct_typing_command(
+#             user_input
+#         )
+
+#         if direct_command:
+#             direct_tool, direct_arguments = direct_command
+
+#             print()
+#             print("⚡ Direct exact-text command detected.")
+#             print(f"🔧 Tool: {direct_tool}")
+#             print(f"📦 Args: {direct_arguments}")
+
+#             try:
+#                 direct_result = execute_tool(
+#                     direct_tool,
+#                     direct_arguments
+#                 )
+#                 print(f"📤 Result: {direct_result}")
+
+#                 # Do not ask Ollama to regenerate the typed text.
+#                 # The computer action is already complete.
+#                 continue
+
+#             except Exception as e:
+#                 print(
+#                     f"❌ Direct command failed: {e}"
+#                 )
+#                 continue
+
+#         current_request_allows_new_window = (
+#             user_requested_new_window(
+#                 user_input
+#             )
+#         )
+
+#         messages.append({
+#             "role": "user",
+#             "content": user_input
+#         })
+
+#         response = ask_ollama(messages)
+
+#         if response is None:
+#             continue
+
+#         assistant_message = response["message"]
+
+#         messages.append(
+#             assistant_message
+#         )
+
+#         # ----------------------------------------------------
+#         # Execute tool calls.
+#         # ----------------------------------------------------
+
+#         tool_calls = assistant_message.get(
+#             "tool_calls",
+#             []
+#         )
+
+#         if tool_calls:
+#             for tool_call in tool_calls:
+#                 name = tool_call["function"]["name"]
+
+#                 arguments = tool_call[
+#                     "function"
+#                 ].get(
+#                     "arguments",
+#                     {}
+#                 )
+
+#                 print()
+#                 print(
+#                     f"🔧 Tool: {name}"
+#                 )
+#                 print(
+#                     f"📦 Args: {arguments}"
+#                 )
+
+#                 try:
+#                     result = execute_tool(
+#                         name,
+#                         arguments
+#                     )
+#                 except Exception as e:
+#                     result = (
+#                         f"Tool execution error: {e}"
+#                     )
+
+#                 print(
+#                     f"📤 Result: {result}"
+#                 )
+
+#                 messages.append({
+#                     "role": "tool",
+#                     "tool_name": name,
+#                     "content": json.dumps(
+#                         result,
+#                         ensure_ascii=False
+#                     )
+#                 })
+
+#             # ------------------------------------------------
+#             # Ask Ollama for the final response after tools.
+#             # ------------------------------------------------
+
+#             final_response = ask_ollama(
+#                 messages
+#             )
+
+#             if final_response is None:
+#                 continue
+
+#             final_message = (
+#                 final_response["message"]
+#             )
+
+#             messages.append(
+#                 final_message
+#             )
+
+#             response_text = (
+#                 final_message.get(
+#                     "content",
+#                     ""
+#                 )
+#             )
+
+#             if response_text:
+#                 print(
+#                     f"\n🤖 JARVIS: {response_text}"
+#                 )
+
+#         else:
+#             response_text = (
+#                 assistant_message.get(
+#                     "content",
+#                     ""
+#                 )
+#             )
+
+#             if response_text:
+#                 print(
+#                     f"\n🤖 JARVIS: {response_text}"
+#                 )
+
+
+# # ============================================================
+# # START
+# # ============================================================
+
+# if __name__ == "__main__":
+#     main()
+
+
+#################################################################################
+
+# import json
+# import subprocess
+# import psutil
+# import ollama
+# import speech_recognition as sr
+# import shutil
+# import sys
+# import sounddevice as sd
+# import numpy as np
+# import tempfile
+# import wave
+# import io
+# import os
+# import time
+# import ctypes
+# from ctypes import wintypes
+# from gtts import gTTS
+# from pygame import mixer
+# import pyautogui
+
+# try:
+#     import pygetwindow as gw
+# except ImportError:
+#     gw = None
+
+
+# # =========================
+# # TEXT TO SPEECH (TTS) با gTTS + pygame
+# # =========================
+
+# class Speaker:
+#     """مدیریت گفتار خروجی با gTTS و pygame"""
+    
+#     def __init__(self):
+#         # راه‌اندازی pygame mixer
+#         mixer.init()
+    
+#     def speak(self, text):
+#         try:
+#             print(f"🔊 Speaking: {text}")
+
+#             with tempfile.NamedTemporaryFile(
+#                 delete=False,
+#                 suffix=".mp3"
+#             ) as tmpfile:
+#                 temp_filename = tmpfile.name
+
+#             # English TTS
+#             tts = gTTS(
+#                 text=text,
+#                 lang="en",
+#                 slow=False
+#             )
+
+#             tts.save(temp_filename)
+
+#             mixer.music.load(temp_filename)
+#             mixer.music.play()
+
+#             while mixer.music.get_busy():
+#                 time.sleep(0.1)
+
+#             try:
+#                 os.unlink(temp_filename)
+#             except:
+#                 pass
+
+#         except Exception as e:
+#             print(f"❌ TTS error: {e}")
+
+
+# # =========================
+# # VOICE - با sounddevice
+# # =========================
+
+# recognizer = sr.Recognizer()
+
+# def listen_with_sounddevice():
+#     """ضبط صدا با sounddevice و تبدیل به فرمت مناسب برای speech_recognition"""
+#     try:
+#         print("\n🎤 Listening...")
+        
+#         # تنظیمات ضبط
+#         duration = 5  # حداکثر ۵ ثانیه
+#         samplerate = 16000  # نرخ نمونه‌برداری
+#         channels = 1  # مونو
+        
+#         # ضبط صدا
+#         audio_data = sd.rec(
+#             int(duration * samplerate),
+#             samplerate=samplerate,
+#             channels=channels,
+#             dtype='int16'
+#         )
+#         sd.wait()  # صبر تا ضبط تموم بشه
+        
+#         # ذخیره موقت در فایل WAV
+#         with tempfile.NamedTemporaryFile(delete=False, suffix='.wav') as tmpfile:
+#             with wave.open(tmpfile.name, 'wb') as wf:
+#                 wf.setnchannels(channels)
+#                 wf.setsampwidth(2)  # 2 bytes for int16
+#                 wf.setframerate(samplerate)
+#                 wf.writeframes(audio_data.tobytes())
+            
+#             # استفاده از speech_recognition برای خواندن فایل
+#             with sr.AudioFile(tmpfile.name) as source:
+#                 audio = recognizer.record(source)
+                
+#         # تشخیص گفتار
+#         try:
+#             text = recognizer.recognize_google(audio, language="fa-IR")
+#             print(f"🗣️ You: {text}")
+#             return text
+#         except sr.UnknownValueError:
+#             print("❌ متوجه نشدم. دوباره بگو.")
+#             return ""
+#         except sr.RequestError:
+#             print("❌ خطا در ارتباط با سرویس تشخیص گفتار.")
+#             return ""
+            
+#     except Exception as e:
+#         print(f"❌ خطا در ضبط صدا: {e}")
+#         return ""
+
+
+# def listen():
+#     """تلاش با روش‌های مختلف برای تشخیص صدا"""
+    
+#     # روش اول: سعی با میکروفون مستقیم (اگه pyaudio نصب باشه)
+#     try:
+#         with sr.Microphone() as source:
+#             print("\n🎤 Listening...")
+#             recognizer.adjust_for_ambient_noise(source, duration=0.5)
+#             audio = recognizer.listen(source, timeout=5, phrase_time_limit=10)
+            
+#         try:
+#             text = recognizer.recognize_google(audio, language="fa-IR")
+#             print(f"🗣️ You: {text}")
+#             return text
+#         except sr.UnknownValueError:
+#             print("❌ متوجه نشدم. دوباره بگو.")
+#             return ""
+#         except sr.RequestError:
+#             print("❌ خطا در ارتباط با سرویس تشخیص گفتار.")
+#             return ""
+            
+#     except (sr.RequestError, OSError, AttributeError):
+#         # اگر pyaudio کار نکرد، از روش دوم استفاده کن
+#         print("💡 روش اول کار نکرد، از روش جایگزین استفاده می‌کنم...")
+#         return listen_with_sounddevice()
+        
+#     except sr.WaitTimeoutError:
+#         print("⏰ زمان گوش دادن تموم شد.")
+#         return ""
+        
+#     except Exception as e:
+#         print(f"❌ خطا: {e}")
+#         return ""
+
+
+# # =========================
+# # SYSTEM TOOLS
+# # =========================
+
+# def get_processes():
+#     processes = []
+#     for p in psutil.process_iter(["pid", "name"]):
+#         try:
+#             processes.append({
+#                 "pid": p.info["pid"],
+#                 "name": p.info["name"]
+#             })
+#         except (psutil.NoSuchProcess, psutil.AccessDenied):
+#             pass
+#     return processes
+
+
+# def is_running(name):
+#     """بررسی اینکه آیا برنامه در حال اجرا هست یا نه"""
+#     name = name.lower()
+#     for p in psutil.process_iter(["name", "pid"]):
+#         try:
+#             if p.info["name"] and p.info["name"].lower() == name:
+#                 return True
+#         except (psutil.NoSuchProcess, psutil.AccessDenied):
+#             pass
+#     return False
+
+
+# # The last application window that the agent intentionally focused.
+# # Keeping this reference prevents a later tool call from accidentally typing
+# # into the terminal / VS Code instead of the application the user requested.
+# last_focused_window = None
+
+
+# def _app_matches_window(window, app_name):
+#     """Return True when a pygetwindow window belongs to the requested app."""
+#     try:
+#         title = (window.title or "").lower()
+#     except Exception:
+#         return False
+
+#     app = app_name.lower().replace(".exe", "").strip()
+
+#     if app == "notepad":
+#         # Windows 10/11 Notepad titles normally contain "Notepad".
+#         return "notepad" in title
+
+#     if app == "chrome":
+#         return "chrome" in title
+#     if app == "firefox":
+#         return "firefox" in title
+#     if app == "calc":
+#         return "calculator" in title or "calc" in title
+#     if app == "spotify":
+#         return "spotify" in title
+
+#     return app in title
+
+
+# def _activate_window(window):
+#     """Restore and activate a window, with a small retry for Windows focus rules."""
+#     global last_focused_window
+
+#     try:
+#         if window.isMinimized:
+#             window.restore()
+
+#         # Windows can reject the first activation immediately after creating
+#         # a window, so retry once.
+#         for _ in range(2):
+#             try:
+#                 window.activate()
+#             except Exception:
+#                 pass
+
+#             time.sleep(0.25)
+
+#             try:
+#                 if window.isActive:
+#                     last_focused_window = window
+#                     return True
+#             except Exception:
+#                 # Some pygetwindow versions do not expose isActive reliably.
+#                 last_focused_window = window
+#                 return True
+
+#         last_focused_window = window
+#         return True
+
+#     except Exception as e:
+#         print(f"⚠️ Could not activate window: {e}")
+#         return False
+
+
+# def focus_app_window(app_name):
+#     """
+#     Find an existing application WINDOW first.
+
+#     Important:
+#     We do not use the process list as the source of truth here. An application
+#     can already have a window even when process detection is unreliable, and
+#     Windows Notepad may use multiple processes/windows depending on the version.
+#     """
+#     if not gw:
+#         print("⚠️ pygetwindow is not installed.")
+#         return False
+
+#     try:
+#         windows = gw.getAllWindows()
+#     except Exception as e:
+#         print(f"⚠️ Could not enumerate windows: {e}")
+#         return False
+
+#     # Prefer a visible, non-minimized window.
+#     candidates = []
+#     for window in windows:
+#         try:
+#             if not window.title:
+#                 continue
+#             if _app_matches_window(window, app_name):
+#                 candidates.append(window)
+#         except Exception:
+#             pass
+
+#     if not candidates:
+#         return False
+
+#     # Prefer the currently active window, otherwise the first normal window.
+#     for window in candidates:
+#         try:
+#             if window.isActive:
+#                 if _activate_window(window):
+#                     print(f"✅ پنجره فعال شد: {window.title}")
+#                     return True
+#         except Exception:
+#             pass
+
+#     for window in candidates:
+#         if _activate_window(window):
+#             print(f"✅ پنجره فعال شد: {window.title}")
+#             return True
+
+#     return False
+
+
+# def _wait_for_app_window(app_name, timeout=5.0):
+#     """Wait until the application's window appears and return whether found."""
+#     deadline = time.time() + timeout
+
+#     while time.time() < deadline:
+#         if focus_app_window(app_name):
+#             return True
+#         time.sleep(0.2)
+
+#     return False
+
+
+# def open_app(app, force_new=False):
+#     """
+#     Open an application.
+
+#     Default behavior:
+#         If a window for the application already exists, activate that SAME
+#         window. Do not create another one.
+
+#     force_new=True:
+#         Explicitly create a new instance/window.
+#     """
+#     # IMPORTANT FIX:
+#     # Look for an existing WINDOW before looking at the process list.
+#     # This is more reliable for Windows Notepad.
+#     if not force_new:
+#         if focus_app_window(app):
+#             print(f"ℹ️ {app} already has an open window. Reusing it.")
+#             return f"{app} is already open. Existing window activated."
+
+#     # Only create a new instance when:
+#     # 1) the user explicitly requested it, OR
+#     # 2) no existing window could be found.
+#     app_path = shutil.which(app)
+
+#     if app_path is None:
+#         known_paths = {
+#             "chrome.exe": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+#             "firefox.exe": r"C:\Program Files\Mozilla Firefox\firefox.exe",
+#             "notepad.exe": "notepad.exe",
+#             "calc.exe": "calc.exe",
+#             "spotify.exe": r"C:\Users\TM\AppData\Roaming\Spotify\Spotify.exe",
+#         }
+#         app_path = known_paths.get(app.lower())
+
+#     if app_path is None:
+#         return f"Application '{app}' not found."
+
+#     try:
+#         subprocess.Popen(app_path)
+#         print(f"✅ برنامه {app} باز شد")
+
+#         # Wait for the actual window and focus it.
+#         if _wait_for_app_window(app, timeout=5.0):
+#             return f"{app} opened successfully and its window is focused."
+
+#         # The process may have started but the window is not visible yet.
+#         return f"{app} started, but its window could not be focused."
+
+#     except Exception as e:
+#         return f"Error opening {app}: {e}"
+
+
+# def normalize_text_for_typing(text):
+#     """
+#     Fix text that arrives from a tool call with literal JSON Unicode escapes.
+
+#     Example:
+#         "\\u0633\\u0644\\u0627\\u0645"
+#     becomes:
+#         "سلام"
+
+#     Real Unicode text is left unchanged.
+#     """
+#     if not isinstance(text, str):
+#         text = str(text)
+
+#     # Decode only literal \\uXXXX / \\UXXXXXXXX sequences.
+#     # Do NOT run .encode('utf-8').decode(...) because that can corrupt
+#     # already-correct Persian/Arabic/Unicode text.
+#     import re
+
+#     def replace_u(match):
+#         try:
+#             return chr(int(match.group(1), 16))
+#         except ValueError:
+#             return match.group(0)
+
+#     text = re.sub(r"\\u([0-9a-fA-F]{4})", replace_u, text)
+#     text = re.sub(r"\\U([0-9a-fA-F]{8})", replace_u, text)
+
+#     return text
+
+
+# def send_unicode(text):
+#     """
+#     تایپ واقعی کاراکترهای یونیکد (فارسی/انگلیسی) با SendInput
+#     بدون استفاده از کلیپبورد — کاراکترها مستقیم به پنجره‌ی فعال فرستاده می‌شن.
+#     """
+#     KEYEVENTF_UNICODE = 0x0004
+#     KEYEVENTF_KEYUP = 0x0002
+#     INPUT_KEYBOARD = 1
+
+#     class KEYBDINPUT(ctypes.Structure):
+#         _fields_ = [
+#             ("wVk", wintypes.WORD),
+#             ("wScan", wintypes.WORD),
+#             ("dwFlags", wintypes.DWORD),
+#             ("time", wintypes.DWORD),
+#             ("dwExtraInfo", ctypes.POINTER(wintypes.ULONG)),
+#         ]
+
+#     class INPUTUNION(ctypes.Union):
+#         _fields_ = [("ki", KEYBDINPUT)]
+
+#     class INPUT(ctypes.Structure):
+#         _fields_ = [("type", wintypes.DWORD), ("union", INPUTUNION)]
+
+#     for ch in text:
+#         # KeyDown
+#         keybd = KEYBDINPUT(0, ord(ch), KEYEVENTF_UNICODE, 0, None)
+#         inp = INPUT(INPUT_KEYBOARD, INPUTUNION(ki=keybd))
+#         ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+#         # KeyUp
+#         keybd_up = KEYBDINPUT(0, ord(ch), KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, None)
+#         inp_up = INPUT(INPUT_KEYBOARD, INPUTUNION(ki=keybd_up))
+#         ctypes.windll.user32.SendInput(1, ctypes.byref(inp_up), ctypes.sizeof(INPUT))
+
+
+# def is_ascii(text):
+#     """بررسی اینکه آیا متن فقط شامل کاراکترهای ASCII هست"""
+#     try:
+#         text.encode('ascii')
+#         return True
+#     except UnicodeEncodeError:
+#         return False
+
+
+# def take_screenshot():
+#     """
+#     Take a screenshot and save it.
+#     """
+#     filename = "screen.png"
+
+#     screenshot = pyautogui.screenshot()
+#     screenshot.save(filename)
+
+#     return f"Screenshot saved as {filename}"
+
+
+# def get_mouse_position():
+#     """
+#     Get current mouse position.
+#     """
+#     x, y = pyautogui.position()
+
+#     return {
+#         "x": x,
+#         "y": y
+#     }
+
+
+# def move_mouse(x, y):
+#     """
+#     Move mouse to coordinates.
+#     """
+#     pyautogui.moveTo(x, y, duration=0.3)
+
+#     return f"Mouse moved to ({x}, {y})"
+
+
+# def click_mouse(x=None, y=None, button="left"):
+#     """
+#     Click mouse at coordinates.
+#     """
+
+#     if x is not None and y is not None:
+#         pyautogui.click(x, y, button=button)
+#     else:
+#         pyautogui.click(button=button)
+
+#     return "Mouse clicked."
+
+
+# def type_text(text, window_title=None):
+#     """
+#     Type text into the intended application window.
+
+#     If window_title is supplied, focus that window.
+#     Otherwise, focus the last window that open_app() intentionally selected.
+#     """
+#     global last_focused_window
+
+#     text = normalize_text_for_typing(text)
+
+#     # If a specific title was requested, use it.
+#     if window_title:
+#         focus_window(window_title)
+
+#     # Otherwise restore focus to the window selected by open_app().
+#     elif last_focused_window is not None:
+#         _activate_window(last_focused_window)
+
+#     time.sleep(0.35)
+
+#     if not text:
+#         return "No text to type."
+
+#     print(f"⌨️ Typing: {text!r}")
+
+#     # pyautogui is fine for ASCII. SendInput with KEYEVENTF_UNICODE is used
+#     # for Persian/Arabic/other Unicode characters.
+#     if is_ascii(text):
+#         pyautogui.write(text, interval=0.03)
+#     else:
+#         send_unicode(text)
+
+#     return "Text typed successfully."
+
+
+# def press_key(key):
+#     """
+#     Press a keyboard key.
+#     """
+
+#     pyautogui.press(key)
+
+#     return f"Key '{key}' pressed."
+
+
+# def hotkey(*keys):
+#     """
+#     Press keyboard combination.
+#     Example: ctrl + l
+#     """
+
+#     pyautogui.hotkey(*keys)
+
+#     return f"Hotkey {' + '.join(keys)} pressed."
+
+
+# def focus_window(title):
+#     global last_focused_window
+
+#     if not gw:
+#         return "pygetwindow not available"
+
+#     windows = gw.getAllWindows()
+
+#     for window in windows:
+#         try:
+#             if title.lower() in (window.title or "").lower():
+#                 if _activate_window(window):
+#                     return f"{window.title} focused."
+#         except Exception:
+#             pass
+
+#     return f"Window '{title}' not found."
+
+
+
+# # =========================
+# # ROBUST WINDOW + TYPING TOOLS
+# # =========================
+
+# import re
+
+# last_focused_window = None
+# current_user_request = ""
+# current_request_allows_new_window = False
+
+
+# def normalize_text_for_typing(text):
+#     """Convert literal JSON Unicode escapes to real Unicode characters."""
+#     if not isinstance(text, str):
+#         text = str(text)
+
+#     def repl_u(match):
+#         try:
+#             return chr(int(match.group(1), 16))
+#         except ValueError:
+#             return match.group(0)
+
+#     text = re.sub(r"\\u([0-9a-fA-F]{4})", repl_u, text)
+#     text = re.sub(r"\\U([0-9a-fA-F]{8})", repl_u, text)
+#     return text
+
+
+# def is_ascii(text):
+#     try:
+#         text.encode("ascii")
+#         return True
+#     except UnicodeEncodeError:
+#         return False
+
+
+# def _window_matches_app(window, app):
+#     try:
+#         title = (window.title or "").lower()
+#     except Exception:
+#         return False
+
+#     app = app.lower().replace(".exe", "").strip()
+
+#     patterns = {
+#         "notepad": ["notepad"],
+#         "chrome": ["chrome"],
+#         "firefox": ["firefox"],
+#         "calc": ["calculator", "calc"],
+#         "spotify": ["spotify"],
+#         "code": ["visual studio code", " - code"],
+#     }
+
+#     return any(p in title for p in patterns.get(app, [app]))
+
+
+# def _get_app_windows(app):
+#     if not gw:
+#         return []
+
+#     try:
+#         return [
+#             w for w in gw.getAllWindows()
+#             if w.title and _window_matches_app(w, app)
+#         ]
+#     except Exception:
+#         return []
+
+
+# def _native_foreground(window):
+#     """Use Win32 to make the selected application the actual foreground window."""
+#     try:
+#         hwnd = int(window._hWnd)
+#     except Exception:
+#         try:
+#             hwnd = int(window._hwnd)
+#         except Exception:
+#             return False
+
+#     try:
+#         user32 = ctypes.windll.user32
+
+#         if user32.IsIconic(hwnd):
+#             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+
+#         # Attach input queues so Windows permits foreground activation.
+#         foreground = user32.GetForegroundWindow()
+#         current_tid = user32.GetWindowThreadProcessId(foreground, None)
+#         target_tid = user32.GetWindowThreadProcessId(hwnd, None)
+
+#         attached = False
+#         if current_tid and target_tid and current_tid != target_tid:
+#             attached = bool(user32.AttachThreadInput(current_tid, target_tid, True))
+
+#         user32.BringWindowToTop(hwnd)
+#         user32.SetForegroundWindow(hwnd)
+#         user32.SetFocus(hwnd)
+
+#         if attached:
+#             user32.AttachThreadInput(current_tid, target_tid, False)
+
+#         time.sleep(0.35)
+
+#         actual = user32.GetForegroundWindow()
+#         ok = actual == hwnd
+
+#         if ok:
+#             print(f"✅ Foreground window: {window.title}")
+#         else:
+#             print(f"⚠️ Windows did not foreground: {window.title}")
+
+#         return ok
+
+#     except Exception as e:
+#         print(f"⚠️ Native focus error: {e}")
+#         return False
+
+
+# def _activate_window(window):
+#     global last_focused_window
+
+#     try:
+#         if window.isMinimized:
+#             window.restore()
+#     except Exception:
+#         pass
+
+#     # Native Win32 activation is more reliable than only pygetwindow.activate().
+#     if _native_foreground(window):
+#         last_focused_window = window
+#         return True
+
+#     try:
+#         window.activate()
+#         time.sleep(0.5)
+#     except Exception:
+#         pass
+
+#     if _native_foreground(window):
+#         last_focused_window = window
+#         return True
+
+#     return False
+
+
+# def focus_app_window(app, prefer_window=None):
+#     """Find and foreground an existing application window."""
+#     global last_focused_window
+
+#     windows = _get_app_windows(app)
+
+#     if prefer_window is not None:
+#         try:
+#             if prefer_window in windows and _activate_window(prefer_window):
+#                 return True
+#         except Exception:
+#             pass
+
+#     # Prefer the currently active matching window.
+#     for window in windows:
+#         try:
+#             if window.isActive and _activate_window(window):
+#                 print(f"✅ Focused: {window.title}")
+#                 return True
+#         except Exception:
+#             pass
+
+#     for window in windows:
+#         if _activate_window(window):
+#             print(f"✅ Focused: {window.title}")
+#             return True
+
+#     return False
+
+
+# def _wait_and_focus(app, timeout=6):
+#     deadline = time.time() + timeout
+
+#     while time.time() < deadline:
+#         if focus_app_window(app):
+#             return True
+#         time.sleep(0.2)
+
+#     return False
+
+
+# def _known_app_path(app):
+#     app = app.lower()
+
+#     paths = {
+#         "chrome.exe": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+#         "chrome": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+#         "firefox.exe": r"C:\Program Files\Mozilla Firefox\firefox.exe",
+#         "firefox": r"C:\Program Files\Mozilla Firefox\firefox.exe",
+#         "notepad.exe": "notepad.exe",
+#         "notepad": "notepad.exe",
+#         "calc.exe": "calc.exe",
+#         "calc": "calc.exe",
+#         "spotify.exe": r"C:\Users\TM\AppData\Roaming\Spotify\Spotify.exe",
+#     }
+
+#     return shutil.which(app) or paths.get(app)
+
+
+# def user_requested_new_window(text):
+#     t = (text or "").lower()
+
+#     phrases = [
+#         "new window", "another window", "new instance",
+#         "open a new", "create a new", "another notepad",
+#         "another chrome", "new chrome", "new notepad",
+#         "پنجره جدید", "پنجره‌ی جدید", "نوت پد جدید",
+#         "نوت‌پد جدید", "کروم جدید", "یکی دیگه", "یکی دیگر",
+#         "یه جدید", "یک جدید", "نمونه جدید",
+#     ]
+
+#     return any(p in t for p in phrases)
+
+
+# def open_app(app, force_new=False):
+#     """
+#     Open/focus an application.
+#     By default an existing window is ALWAYS reused.
+#     A new instance is allowed only when force_new=True.
+#     """
+#     global last_focused_window
+
+#     if not force_new:
+#         if focus_app_window(app):
+#             print(f"ℹ️ {app} already has an open window. Reusing it.")
+#             return f"{app} is already open and focused."
+
+#     path = _known_app_path(app)
+
+#     if not path:
+#         return f"Application '{app}' not found."
+
+#     try:
+#         subprocess.Popen(path)
+#         print(f"✅ Started {app}")
+
+#         if _wait_and_focus(app, timeout=7):
+#             return f"{app} opened and focused."
+
+#         return f"{app} started, but its window could not be focused."
+
+#     except Exception as e:
+#         return f"Error opening {app}: {e}"
+
+
+# def _actual_foreground_is_app(app):
+#     if not gw:
+#         return False
+
+#     try:
+#         active = gw.getActiveWindow()
+#         return active is not None and _window_matches_app(active, app)
+#     except Exception:
+#         return False
+
+
+# def send_unicode(text):
+#     """Send real Unicode characters directly through Windows SendInput."""
+#     KEYEVENTF_UNICODE = 0x0004
+#     KEYEVENTF_KEYUP = 0x0002
+#     INPUT_KEYBOARD = 1
+
+#     class KEYBDINPUT(ctypes.Structure):
+#         _fields_ = [
+#             ("wVk", wintypes.WORD),
+#             ("wScan", wintypes.WORD),
+#             ("dwFlags", wintypes.DWORD),
+#             ("time", wintypes.DWORD),
+#             ("dwExtraInfo", ctypes.POINTER(wintypes.ULONG)),
+#         ]
+
+#     class INPUTUNION(ctypes.Union):
+#         _fields_ = [("ki", KEYBDINPUT)]
+
+#     class INPUT(ctypes.Structure):
+#         _fields_ = [
+#             ("type", wintypes.DWORD),
+#             ("union", INPUTUNION),
+#         ]
+
+#     user32 = ctypes.windll.user32
+
+#     for ch in text:
+#         down = KEYBDINPUT(
+#             0, ord(ch), KEYEVENTF_UNICODE, 0, None
+#         )
+#         inp = INPUT(INPUT_KEYBOARD, INPUTUNION(ki=down))
+#         user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+#         up = KEYBDINPUT(
+#             0, ord(ch), KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, None
+#         )
+#         inp_up = INPUT(INPUT_KEYBOARD, INPUTUNION(ki=up))
+#         user32.SendInput(1, ctypes.byref(inp_up), ctypes.sizeof(INPUT))
+
+
+# def type_text(text, app=None):
+#     """
+#     Type into the explicitly selected application.
+#     If app is supplied, ALWAYS re-focus that app before typing.
+#     """
+#     global last_focused_window
+
+#     text = normalize_text_for_typing(text)
+
+#     if not text:
+#         return "No text to type."
+
+#     # If the tool knows the target app, use it as the source of truth.
+#     if app:
+#         if not focus_app_window(app, prefer_window=last_focused_window):
+#             return f"Could not focus {app}. Text was NOT typed."
+
+#         # Verify that the intended app is actually foreground.
+#         if not _actual_foreground_is_app(app):
+#             return f"{app} is not the foreground window. Text was NOT typed."
+
+#     elif last_focused_window is not None:
+#         if not _activate_window(last_focused_window):
+#             return "Could not restore the target window. Text was NOT typed."
+
+#     else:
+#         return "No target application is selected. Text was NOT typed."
+
+#     time.sleep(0.4)
+#     print(f"⌨️ Typing: {text!r}")
+
+#     try:
+#         if is_ascii(text):
+#             pyautogui.write(text, interval=0.025)
+#         else:
+#             send_unicode(text)
+
+#         return "Text typed successfully."
+
+#     except Exception as e:
+#         return f"Typing failed: {e}"
+
+
+# def open_app_and_type(app, text, force_new=False):
+#     """
+#     Atomic computer action:
+#     1. Open/reuse application.
+#     2. Focus the actual application window.
+#     3. Verify it is foreground.
+#     4. Type the exact requested text.
+
+#     This prevents the LLM from opening Chrome/Notepad and forgetting
+#     to make the second type_text tool call.
+#     """
+#     print(f"🔧 Combined action: {app} -> {text!r}")
+
+#     result = open_app(app, force_new=force_new)
+
+#     if "not found" in result.lower() or "error opening" in result.lower():
+#         return result
+
+#     # Re-find the window because opening a new process may create a new HWND.
+#     if not focus_app_window(app):
+#         return f"{app} opened, but I could not focus its window. Text was NOT typed."
+
+#     if not _actual_foreground_is_app(app):
+#         return f"{app} is not actually foreground. Text was NOT typed."
+
+#     return type_text(text, app=app)
+
+
+# def take_screenshot():
+#     filename = "screen.png"
+#     pyautogui.screenshot().save(filename)
+#     return f"Screenshot saved as {filename}"
+
+
+# def get_mouse_position():
+#     x, y = pyautogui.position()
+#     return {"x": x, "y": y}
+
+
+# def move_mouse(x, y):
+#     pyautogui.moveTo(x, y, duration=0.3)
+#     return f"Mouse moved to ({x}, {y})"
+
+
+# def click_mouse(x=None, y=None, button="left"):
+#     if x is not None and y is not None:
+#         pyautogui.click(x, y, button=button)
+#     else:
+#         pyautogui.click(button=button)
+#     return "Mouse clicked."
+
+
+# def press_key(key):
+#     pyautogui.press(key)
+#     return f"Key '{key}' pressed."
+
+
+# def hotkey(*keys):
+#     pyautogui.hotkey(*keys)
+#     return f"Hotkey {' + '.join(keys)} pressed."
+
+
+# def focus_window(title):
+#     if not gw:
+#         return "pygetwindow not available"
+
+#     for window in gw.getAllWindows():
+#         try:
+#             if title.lower() in (window.title or "").lower():
+#                 if _activate_window(window):
+#                     return f"{window.title} focused."
+#         except Exception:
+#             pass
+
+#     return f"Window '{title}' not found."
+
+
+# # =========================
+# # TOOLS
+# # =========================
+
+# tools = [
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "get_processes",
+#             "description": "List currently running processes.",
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {}
+#             }
+#         }
+#     },
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "open_app_and_type",
+#             "description": (
+#                 "PRIMARY tool for commands like 'open Chrome and write X', "
+#                 "'open Notepad and type X', or 'write X in Chrome'. "
+#                 "This single tool MUST be used when the user wants an application "
+#                 "opened/focused AND text typed into it."
+#             ),
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {
+#                     "app": {
+#                         "type": "string",
+#                         "description": "Executable name, e.g. chrome.exe or notepad.exe"
+#                     },
+#                     "text": {
+#                         "type": "string",
+#                         "description": "EXACT text the user wants typed. Do not translate or alter it."
+#                     },
+#                     "force_new": {
+#                         "type": "boolean",
+#                         "description": "True only if the USER explicitly requests a new/another window.",
+#                         "default": False
+#                     }
+#                 },
+#                 "required": ["app", "text"]
+#             }
+#         }
+#     },
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "open_app",
+#             "description": (
+#                 "Open or focus an application WITHOUT typing. "
+#                 "Reuse an existing window unless the user explicitly requests a new one."
+#             ),
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {
+#                     "app": {
+#                         "type": "string",
+#                         "description": "Executable name, e.g. chrome.exe or notepad.exe"
+#                     },
+#                     "force_new": {
+#                         "type": "boolean",
+#                         "default": False
+#                     }
+#                 },
+#                 "required": ["app"]
+#             }
+#         }
+#     },
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "type_text",
+#             "description": (
+#                 "Type text into an application that is already selected. "
+#                 "When the user says 'write X in Chrome/Notepad', prefer open_app_and_type."
+#             ),
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {
+#                     "text": {
+#                         "type": "string",
+#                         "description": "Exact text to type."
+#                     },
+#                     "app": {
+#                         "type": "string",
+#                         "description": "Target executable when known, e.g. chrome.exe."
+#                     }
+#                 },
+#                 "required": ["text"]
+#             }
+#         }
+#     },
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "take_screenshot",
+#             "description": "Take a screenshot.",
+#             "parameters": {"type": "object", "properties": {}}
+#         }
+#     },
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "get_mouse_position",
+#             "description": "Get mouse coordinates.",
+#             "parameters": {"type": "object", "properties": {}}
+#         }
+#     },
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "move_mouse",
+#             "description": "Move mouse to screen coordinates.",
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {
+#                     "x": {"type": "integer"},
+#                     "y": {"type": "integer"}
+#                 },
+#                 "required": ["x", "y"]
+#             }
+#         }
+#     },
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "click_mouse",
+#             "description": "Click the mouse.",
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {
+#                     "x": {"type": "integer"},
+#                     "y": {"type": "integer"},
+#                     "button": {
+#                         "type": "string",
+#                         "enum": ["left", "right"]
+#                     }
+#                 },
+#                 "required": ["x", "y"]
+#             }
+#         }
+#     },
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "press_key",
+#             "description": "Press a keyboard key.",
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {
+#                     "key": {"type": "string"}
+#                 },
+#                 "required": ["key"]
+#             }
+#         }
+#     },
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "hotkey",
+#             "description": "Press a keyboard combination.",
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {
+#                     "keys": {
+#                         "type": "array",
+#                         "items": {"type": "string"}
+#                     }
+#                 },
+#                 "required": ["keys"]
+#             }
+#         }
+#     }
+# ]
+
+
+# # =========================
+# # TOOL EXECUTOR
+# # =========================
+
+# def execute_tool(name, arguments):
+#     if name == "get_processes":
+#         return get_processes()
+
+#     if name == "open_app_and_type":
+#         requested_new = bool(arguments.get("force_new", False))
+#         force_new = requested_new and current_request_allows_new_window
+
+#         if requested_new and not current_request_allows_new_window:
+#             print("ℹ️ Ignoring LLM force_new=True because the user did not request a new window.")
+
+#         return open_app_and_type(
+#             arguments["app"],
+#             arguments["text"],
+#             force_new=force_new
+#         )
+
+#     if name == "open_app":
+#         requested_new = bool(arguments.get("force_new", False))
+#         force_new = requested_new and current_request_allows_new_window
+
+#         if requested_new and not current_request_allows_new_window:
+#             print("ℹ️ Ignoring LLM force_new=True because the user did not request a new window.")
+
+#         return open_app(arguments["app"], force_new=force_new)
+
+#     if name == "type_text":
+#         return type_text(
+#             arguments["text"],
+#             app=arguments.get("app")
+#         )
+
+#     if name == "take_screenshot":
+#         return take_screenshot()
+
+#     if name == "get_mouse_position":
+#         return get_mouse_position()
+
+#     if name == "move_mouse":
+#         return move_mouse(arguments["x"], arguments["y"])
+
+#     if name == "click_mouse":
+#         return click_mouse(
+#             arguments.get("x"),
+#             arguments.get("y"),
+#             arguments.get("button", "left")
+#         )
+
+#     if name == "press_key":
+#         return press_key(arguments["key"])
+
+#     if name == "hotkey":
+#         return hotkey(*arguments["keys"])
+
+#     return "Unknown tool."
+
+
+# # =========================
+# # AGENT
+# # =========================
+
+# def main():
+#     global current_user_request, current_request_allows_new_window
+
+#     speaker = Speaker()
+
+#     print("=" * 50)
+#     print("🤖 Voice AI Agent started")
+#     print("🎤 به کامپیوترت بگو چه کاری انجام بده")
+#     print("💡 برای خروج بگو 'خروج' یا 'exit'")
+#     print("=" * 50)
+
+#     speaker.speak("Hello! I am your voice assistant. How can I help you?")
+
+#     try:
+#         devices = sd.query_devices()
+#         print(f"✅ {len(devices)} دستگاه صوتی پیدا شد!")
+#     except Exception as e:
+#         print(f"⚠️ خطا در پیدا کردن دستگاه صوتی: {e}")
+
+#     messages = [
+#         {
+#             "role": "system",
+#             "content": r"""
+# You are a local Windows computer assistant.
+
+# CRITICAL TOOL RULES:
+
+# 1. If the user wants text typed into an application, use the target application's
+#    executable name and preserve the EXACT text.
+
+# 2. If the user says ANY variation of:
+#    - "open Chrome and write Hello"
+#    - "write Hello in Chrome"
+#    - "open Notepad and type Hello"
+#    - "inside Notepad write Hello"
+#    then use ONE tool call:
+#        open_app_and_type(app="chrome.exe", text="Hello")
+#    or:
+#        open_app_and_type(app="notepad.exe", text="Hello")
+
+# 3. NEVER call only open_app when the user also asked you to type/write something.
+
+# 4. NEVER translate, paraphrase, correct, summarize, or change the requested text.
+#    Pass the exact intended text to the `text` argument.
+
+# 5. NEVER convert Persian/Arabic text into literal \\uXXXX strings.
+#    Send real Unicode text.
+
+# 6. `force_new=true` is allowed ONLY when the USER explicitly asks for a
+#    new/another window. Never infer it from context.
+
+# 7. For "write in Chrome", use chrome.exe.
+#    For "write in Notepad", use notepad.exe.
+
+# 8. If a target application is already open, reuse its existing window by default.
+
+# 9. The Python tool implementation verifies that the requested application is
+#    actually foreground before typing. Never claim success unless the tool result
+#    says it succeeded.
+
+# 10. If speech recognition produces an imperfect transcription, do not invent a
+#     different phrase. Use the text that was actually recognized.
+
+# Examples:
+
+# User: "Open Chrome and write Hello Ali"
+# Tool:
+# open_app_and_type(app="chrome.exe", text="Hello Ali")
+
+# User: "Write Python Agent in Chrome"
+# Tool:
+# open_app_and_type(app="chrome.exe", text="Python Agent")
+
+# User: "نوت پد رو باز کن و بنویس سلام علی"
+# Tool:
+# open_app_and_type(app="notepad.exe", text="سلام علی")
+
+# User: "یه نوت پد جدید باز کن"
+# Tool:
+# open_app(app="notepad.exe", force_new=true)
+
+# User: "یه کروم جدید باز کن"
+# Tool:
+# open_app(app="chrome.exe", force_new=true)
+
+# The user speaks Persian frequently. Respond conversationally in Persian when appropriate.
+# """
+#         }
+#     ]
+
+#     while True:
+#         user_input = listen()
+
+#         if not user_input:
+#             continue
+
+#         current_user_request = user_input
+#         current_request_allows_new_window = user_requested_new_window(user_input)
+
+#         if "خروج" in user_input.lower() or "exit" in user_input.lower():
+#             speaker.speak("Goodbye! Have a nice day.")
+#             print("👋 خداحافظ!")
+#             break
+
+#         messages.append({
+#             "role": "user",
+#             "content": user_input
+#         })
+
+#         try:
+#             response = ollama.chat(
+#                 model="llama3.2",
+#                 messages=messages,
+#                 tools=tools,
+#             )
+#         except Exception as e:
+#             print(f"❌ خطا در ارتباط با اولاما: {e}")
+#             speaker.speak("Sorry, I couldn't connect to the AI model.")
+#             continue
+
+#         assistant_message = response["message"]
+#         messages.append(assistant_message)
+
+#         if assistant_message.get("tool_calls"):
+#             for tool_call in assistant_message["tool_calls"]:
+#                 name = tool_call["function"]["name"]
+#                 arguments = tool_call["function"].get("arguments", {})
+
+#                 print(f"\n🔧 Tool: {name}")
+#                 print(f"📦 Args: {arguments}")
+
+#                 result = execute_tool(name, arguments)
+#                 print(f"📤 Result: {result}")
+
+#                 messages.append({
+#                     "role": "tool",
+#                     "tool_name": name,
+#                     "content": json.dumps(result, ensure_ascii=False)
+#                 })
+
+#             try:
+#                 final_response = ollama.chat(
+#                     model="llama3.2",
+#                     messages=messages,
+#                     tools=tools,
+#                 )
+
+#                 final_message = final_response["message"]
+#                 messages.append(final_message)
+
+#                 response_text = final_message.get("content", "")
+#                 print(f"\n🤖 Agent: {response_text}")
+
+#                 if response_text:
+#                     speaker.speak(response_text)
+
+#             except Exception as e:
+#                 print(f"❌ خطا در دریافت پاسخ نهایی: {e}")
+#                 speaker.speak("Sorry, I couldn't complete the response.")
+
+#         else:
+#             response_text = assistant_message.get("content", "")
+#             print(f"\n🤖 Agent: {response_text}")
+
+#             if response_text:
+#                 speaker.speak(response_text)
+
+
+# if __name__ == "__main__":
+#     main()
+
+#**********************************************************************
+
+# import json
+# import subprocess
+# import psutil
+# import ollama
+# import shutil
+
+
+# # =========================
+# # SYSTEM TOOLS
+# # =========================
+
+# def get_processes():
+#     processes = []
+
+#     for p in psutil.process_iter(["pid", "name"]):
+#         try:
+#             processes.append({
+#                 "pid": p.info["pid"],
+#                 "name": p.info["name"]
+#             })
+#         except (psutil.NoSuchProcess, psutil.AccessDenied):
+#             pass
+
+#     return processes
+
+
+# def is_running(name):
+#     name = name.lower()
+
+#     for p in psutil.process_iter(["name"]):
+#         try:
+#             if p.info["name"] and p.info["name"].lower() == name:
+#                 return True
+#         except (psutil.NoSuchProcess, psutil.AccessDenied):
+#             pass
+
+#     return False
+
+
+# def open_app(app):
+#     # اول با shutil که توی PATH بگرده
+#     app_path = shutil.which(app)
+    
+#     # اگر پیدا نشد، مسیرهای معروف رو چک کن
+#     if app_path is None:
+#         known_paths = {
+#             "chrome.exe": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+#             "firefox.exe": r"C:\Program Files\Mozilla Firefox\firefox.exe",
+#             "notepad.exe": "notepad.exe",
+#             "calc.exe": "calc.exe",
+#         }
+        
+#         app_lower = app.lower()
+#         if app_lower in known_paths:
+#             app_path = known_paths[app_lower]
+    
+#     if app_path is None:
+#         return f"❌ Application '{app}' not found. Please provide full path."
+    
+#     subprocess.Popen(app_path)
+#     return f"✅ {app} opened successfully."
+
+
+# # =========================
+# # TOOLS
+# # =========================
+
+# tools = [
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "get_processes",
+#             "description": "Get the list of currently running processes on the computer.",
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {},
+#             },
+#         },
+#     },
+#     {
+#         "type": "function",
+#         "function": {
+#             "name": "open_app",
+#             "description": "Open an application on the computer.",
+#             "parameters": {
+#                 "type": "object",
+#                 "properties": {
+#                     "app": {
+#                         "type": "string",
+#                         "description": "Application executable name, for example chrome.exe"
+#                     }
+#                 },
+#                 "required": ["app"],
+#             },
+#         },
+#     },
+# ]
+
+
+# # =========================
+# # TOOL EXECUTOR
+# # =========================
+
+# def execute_tool(name, arguments):
+
+#     if name == "get_processes":
+#         return get_processes()
+
+#     if name == "open_app":
+#         return open_app(arguments["app"])
+
+#     return "Unknown tool."
+
+
+# # =========================
+# # AGENT
+# # =========================
+
+# def main():
+
+#     print("🤖 Local AI Agent started")
+#     print("Type 'exit' to quit.")
+
+#     messages = [
+#         {
+#             "role": "system",
+#             "content": """
+# You are a local computer assistant.
+
+# You can control the user's computer using tools.
+
+# IMPORTANT:
+# - Use tools when the user asks you to perform an action.
+# - Before opening an application, check if it is already running when appropriate.
+# - Never claim that an action was completed unless the tool actually executed.
+# - Keep responses short.
+# """
+#         }
+#     ]
+
+#     while True:
+
+#         user_input = input("\nYou: ")
+
+#         if user_input.lower() == "exit":
+#             break
+
+#         messages.append({
+#             "role": "user",
+#             "content": user_input
+#         })
+
+#         # =========================
+#         # ASK LLAMA
+#         # =========================
+
+#         response = ollama.chat(
+#             model="llama3.2",
+#             messages=messages,
+#             tools=tools,
+#         )
+
+#         assistant_message = response["message"]
+
+#         messages.append(assistant_message)
+
+#         # =========================
+#         # TOOL CALLS
+#         # =========================
+
+#         if assistant_message.get("tool_calls"):
+
+#             for tool_call in assistant_message["tool_calls"]:
+
+#                 name = tool_call["function"]["name"]
+
+#                 arguments = tool_call["function"].get("arguments", {})
+
+#                 print(f"\n🔧 Tool: {name}")
+#                 print(f"📦 Args: {arguments}")
+
+#                 result = execute_tool(
+#                     name,
+#                     arguments
+#                 )
+
+#                 print(f"📤 Result: {result}")
+
+#                 messages.append({
+#                     "role": "tool",
+#                     "tool_name": name,
+#                     "content": json.dumps(
+#                         result,
+#                         ensure_ascii=False
+#                     )
+#                 })
+
+#             # =========================
+#             # SEND TOOL RESULT TO LLAMA
+#             # =========================
+
+#             final_response = ollama.chat(
+#                 model="llama3.2",
+#                 messages=messages,
+#                 tools=tools,
+#             )
+
+#             final_message = final_response["message"]
+
+#             messages.append(final_message)
+
+#             print(f"\nAgent: {final_message['content']}")
+
+#         else:
+
+#             print(f"\nAgent: {assistant_message['content']}")
+
+
+# if __name__ == "__main__":
+#     main()

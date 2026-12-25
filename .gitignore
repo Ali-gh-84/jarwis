@@ -1,0 +1,25 @@
+# Secrets - NEVER commit
+.env
+*.env
+
+# Virtual environment
+venv/
+.venv/
+
+# Generated runtime artifacts
+logs/
+screenshots/
+screen.png
+browser_profiles/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Local backups
+*.bak
+
+# ide config
+.freebuff/
