@@ -413,7 +413,8 @@ def open_app(
         existing = []
 
     if existing and not force_new:
-        window = win.focus(app)
+        # Reuse the window list we already enumerated instead of listing again.
+        window = win.focus(app, windows=existing)
         if window is not None:
             return ToolResult.ok(
                 action,
@@ -653,8 +654,21 @@ def chrome_new_tab_type(
                 data={"window": window.describe()},
             )
 
+    previous_title = window.title
     _gui_call("new tab", gui().hotkey, "ctrl", "t")
-    time.sleep(0.4)
+    # Condition-based wait for the new tab (replaces a fixed 0.4s sleep): poll the
+    # foreground window title briefly and continue as soon as the tab appears.
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        try:
+            current = win.foreground_window()
+        except Exception:
+            current = None
+        if current is not None:
+            title = (current.title or "").lower()
+            if title != previous_title.lower() or "new tab" in title or "تب جدید" in title or "تب تازه" in title:
+                break
+        time.sleep(0.03)
 
     typed = type_text(
         text,

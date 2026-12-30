@@ -580,6 +580,30 @@ def _foreground_is(hwnd: int) -> bool:
         return False
 
 
+def _wait_for_foreground(hwnd: int, timeout_s: float, *, interval_s: float = 0.005) -> bool:
+    """Poll until the window owns the foreground or the short budget expires."""
+
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        if _foreground_is(hwnd):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval_s)
+
+
+def _wait_for_state(check, timeout_s: float, *, interval_s: float = 0.01) -> bool:
+    """Condition-based replacement for fixed settle sleeps."""
+
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        if check():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval_s)
+
+
 def activate(hwnd: int, *, attempts: int = 3, backoff_ms: int = 150) -> bool:
     """Restore + foreground a window, verifying the result after every attempt.
 
@@ -621,16 +645,15 @@ def activate(hwnd: int, *, attempts: int = 3, backoff_ms: int = 150) -> bool:
                             attached.append(tid)
 
             try:
+                wait_s = 0.05 + (backoff_ms / 1000.0) * (attempt - 1)
                 _force_foreground(hwnd, alt_tap=False)
-                time.sleep(0.05 + (backoff_ms / 1000.0) * (attempt - 1))
-                if _foreground_is(hwnd):
+                if _wait_for_foreground(hwnd, wait_s):
                     return True
 
                 # Foreground lock workaround: a synthetic ALT tap tells Windows the
                 # user just interacted with this process.
                 _force_foreground(hwnd, alt_tap=True)
-                time.sleep(0.05 + (backoff_ms / 1000.0) * (attempt - 1))
-                if _foreground_is(hwnd):
+                if _wait_for_foreground(hwnd, wait_s):
                     return True
 
                 # Last resort: a minimize/restore cycle can take the foreground.
@@ -639,8 +662,7 @@ def activate(hwnd: int, *, attempts: int = 3, backoff_ms: int = 150) -> bool:
                     time.sleep(0.05)
                     _optional_user32("ShowWindow", wintypes.HWND(hwnd), SW_RESTORE)
                     _force_foreground(hwnd, alt_tap=True)
-                    time.sleep(0.05 + (backoff_ms / 1000.0) * (attempt - 1))
-                    if _foreground_is(hwnd):
+                    if _wait_for_foreground(hwnd, wait_s):
                         return True
             finally:
                 for tid in attached:
@@ -764,25 +786,25 @@ def close_window(hwnd: int, *, wait_s: float = 3.0, interval_s: float = 0.1) -> 
 
 
 def minimize_window(hwnd: int, *, settle_s: float = 0.15) -> bool:
-    """Minimize a window and confirm IsIconic afterwards."""
+    """Minimize a window and poll IsIconic up to ``settle_s`` (usually instant)."""
 
     if not hwnd:
         return False
     _optional_user32("ShowWindow", wintypes.HWND(hwnd), SW_MINIMIZE)
-    time.sleep(settle_s)
-    iconic = _optional_user32("IsIconic", wintypes.HWND(hwnd))
-    return bool(iconic)
+    return _wait_for_state(
+        lambda: bool(_optional_user32("IsIconic", wintypes.HWND(hwnd))), settle_s
+    )
 
 
 def maximize_window(hwnd: int, *, settle_s: float = 0.15) -> bool:
-    """Maximize a window and confirm IsZoomed afterwards."""
+    """Maximize a window and poll IsZoomed up to ``settle_s`` (usually instant)."""
 
     if not hwnd:
         return False
     _optional_user32("ShowWindow", wintypes.HWND(hwnd), SW_MAXIMIZE)
-    time.sleep(settle_s)
-    zoomed = _optional_user32("IsZoomed", wintypes.HWND(hwnd))
-    return bool(zoomed)
+    return _wait_for_state(
+        lambda: bool(_optional_user32("IsZoomed", wintypes.HWND(hwnd))), settle_s
+    )
 
 
 def restore_window(hwnd: int, *, settle_s: float = 0.15) -> bool:
@@ -791,11 +813,16 @@ def restore_window(hwnd: int, *, settle_s: float = 0.15) -> bool:
     if not hwnd:
         return False
     _optional_user32("ShowWindow", wintypes.HWND(hwnd), SW_RESTORE)
-    time.sleep(settle_s)
-    iconic = _optional_user32("IsIconic", wintypes.HWND(hwnd))
-    if iconic is None:
-        return False
-    return not bool(iconic)
+    deadline = time.monotonic() + max(0.0, settle_s)
+    while True:
+        iconic = _optional_user32("IsIconic", wintypes.HWND(hwnd))
+        if iconic is None:
+            return False
+        if not bool(iconic):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.01)
 
 
 def screen_size() -> tuple[int, int]:

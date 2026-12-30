@@ -1,0 +1,304 @@
+{
+  "label": "baseline",
+  "python": "3.14.6",
+  "model": "llama3.2",
+  "timestamp": "2026-12-25T21:53:46",
+  "deterministic": {
+    "A_minimize_notepad": {
+      "iterations": 10,
+      "pipeline_median_ms": 5.567,
+      "pipeline_p50_ms": 5.567,
+      "pipeline_p95_ms": 7.933,
+      "pipeline_min_ms": 4.912,
+      "pipeline_max_ms": 9.035,
+      "pipeline_samples_ms": [
+        9.035,
+        6.586,
+        5.714,
+        5.892,
+        6.083,
+        5.421,
+        5.317,
+        5.178,
+        4.912,
+        5.323
+      ],
+      "llm_calls": 2,
+      "tools_per_call": [
+        52,
+        52
+      ],
+      "tools_bytes_per_call": [
+        25342,
+        25342
+      ],
+      "prompt_tokens_est": 10136,
+      "modeled_e2e_ms": 6613.7,
+      "modeled_note": "pipeline_median + llm_calls*3000ms + est_prompt_tokens*0.06ms"
+    },
+    "B_list_applications": {
+      "iterations": 10,
+      "pipeline_median_ms": 5.084,
+      "pipeline_p50_ms": 5.084,
+      "pipeline_p95_ms": 5.134,
+      "pipeline_min_ms": 4.691,
+      "pipeline_max_ms": 5.145,
+      "pipeline_samples_ms": [
+        5.111,
+        5.12,
+        4.925,
+        5.081,
+        4.7,
+        4.691,
+        5.106,
+        5.086,
+        5.145,
+        4.756
+      ],
+      "llm_calls": 2,
+      "tools_per_call": [
+        52,
+        52
+      ],
+      "tools_bytes_per_call": [
+        25342,
+        25342
+      ],
+      "prompt_tokens_est": 10136,
+      "modeled_e2e_ms": 6613.2,
+      "modeled_note": "pipeline_median + llm_calls*3000ms + est_prompt_tokens*0.06ms"
+    },
+    "C_google_search": {
+      "iterations": 10,
+      "pipeline_median_ms": 5.217,
+      "pipeline_p50_ms": 5.217,
+      "pipeline_p95_ms": 5.832,
+      "pipeline_min_ms": 4.601,
+      "pipeline_max_ms": 6.172,
+      "pipeline_samples_ms": [
+        5.416,
+        5.054,
+        5.326,
+        4.984,
+        5.271,
+        4.601,
+        6.172,
+        4.71,
+        5.164,
+        5.307
+      ],
+      "llm_calls": 2,
+      "tools_per_call": [
+        52,
+        52
+      ],
+      "tools_bytes_per_call": [
+        25342,
+        25342
+      ],
+      "prompt_tokens_est": 10136,
+      "modeled_e2e_ms": 6613.4,
+      "modeled_note": "pipeline_median + llm_calls*3000ms + est_prompt_tokens*0.06ms"
+    },
+    "D_multistep_browser": {
+      "iterations": 10,
+      "pipeline_median_ms": 6.109,
+      "pipeline_p50_ms": 6.109,
+      "pipeline_p95_ms": 6.505,
+      "pipeline_min_ms": 5.911,
+      "pipeline_max_ms": 6.557,
+      "pipeline_samples_ms": [
+        6.085,
+        6.557,
+        5.911,
+        6.105,
+        5.927,
+        6.333,
+        6.441,
+        6.114,
+        6.02,
+        6.174
+      ],
+      "llm_calls": 3,
+      "tools_per_call": [
+        52,
+        52,
+        52
+      ],
+      "tools_bytes_per_call": [
+        25342,
+        25342,
+        25342
+      ],
+      "prompt_tokens_est": 15205,
+      "modeled_e2e_ms": 9918.4,
+      "modeled_note": "pipeline_median + llm_calls*3000ms + est_prompt_tokens*0.06ms"
+    },
+    "E_messaging_draft": {
+      "iterations": 10,
+      "pipeline_median_ms": 3.602,
+      "pipeline_p50_ms": 3.602,
+      "pipeline_p95_ms": 3.886,
+      "pipeline_min_ms": 2.957,
+      "pipeline_max_ms": 3.904,
+      "pipeline_samples_ms": [
+        3.493,
+        2.957,
+        3.259,
+        3.59,
+        3.864,
+        3.708,
+        3.594,
+        3.904,
+        3.61,
+        3.653
+      ],
+      "llm_calls": 0,
+      "tools_per_call": [],
+      "tools_bytes_per_call": [],
+      "prompt_tokens_est": 0,
+      "modeled_e2e_ms": 3.6,
+      "modeled_note": "pipeline_median + llm_calls*3000ms + est_prompt_tokens*0.06ms"
+    },
+    "F_confirmation_flow": {
+      "iterations": 10,
+      "pipeline_median_ms": 3.629,
+      "pipeline_p50_ms": 3.629,
+      "pipeline_p95_ms": 4.634,
+      "pipeline_min_ms": 3.049,
+      "pipeline_max_ms": 4.982,
+      "pipeline_samples_ms": [
+        3.838,
+        3.63,
+        4.982,
+        3.629,
+        3.606,
+        4.21,
+        3.769,
+        3.049,
+        3.524,
+        3.237
+      ],
+      "llm_calls": 1,
+      "tools_per_call": [
+        52
+      ],
+      "tools_bytes_per_call": [
+        25342
+      ],
+      "prompt_tokens_est": 5068,
+      "modeled_e2e_ms": 3307.7,
+      "modeled_note": "pipeline_median + llm_calls*3000ms + est_prompt_tokens*0.06ms",
+      "confirm_median_ms": 604.806,
+      "confirm_p50_ms": 604.806,
+      "confirm_p95_ms": 605.632,
+      "confirm_min_ms": 603.548,
+      "confirm_max_ms": 605.658,
+      "confirm_samples_ms": [
+        605.658,
+        604.894,
+        605.601,
+        604.946,
+        604.808,
+        604.804,
+        604.447,
+        604.136,
+        604.615,
+        603.548
+      ]
+    }
+  },
+  "components": {
+    "schema_build_and_serialize_100x_ms": 110.153,
+    "schema_build_and_serialize_per_call_ms": 1.1015,
+    "schema_count": 52,
+    "schema_json_bytes": 25342,
+    "list_windows_median_ms": 0.708,
+    "list_windows_window_count": 11,
+    "discovery_first_lookup_ms": 0.407,
+    "fastpath_command_parse_us": -1.0,
+    "fastpath_typing_parse_us": 4.16
+  },
+  "cdp_session": {
+    "iterations": 40,
+    "total_ms": 137.72,
+    "per_call_ms": 3.443,
+    "new_connections_during_calls": 40
+  },
+  "real_ollama": {
+    "available": true,
+    "model": "llama3.2",
+    "results": {
+      "C_google_search": {
+        "prompt": "Search Google for FastAPI tutorials.",
+        "tools_sent": 52,
+        "tools_bytes": 25342,
+        "runs": [
+          {
+            "error": "ReadTimeout: timed out"
+          }
+        ],
+        "median_wall_ms": null,
+        "prompt_tokens": null
+      },
+      "E_messaging_draft": {
+        "prompt": "Write this message to Saved Messages but do not send it: JARVIS performance test.",
+        "tools_sent": 52,
+        "tools_bytes": 25342,
+        "runs": [
+          {
+            "wall_ms": 68148.6,
+            "prompt_eval_count": 5172,
+            "eval_count": 27,
+            "prompt_eval_ms": 5453.1,
+            "load_ms": 517.5,
+            "tool_calls": [
+              "telegram_web_prepare_message"
+            ]
+          },
+          {
+            "wall_ms": 8879.0,
+            "prompt_eval_count": 5172,
+            "eval_count": 27,
+            "prompt_eval_ms": 325.7,
+            "load_ms": 587.9,
+            "tool_calls": [
+              "telegram_web_prepare_message"
+            ]
+          }
+        ],
+        "median_wall_ms": 38513.8,
+        "prompt_tokens": 5172
+      },
+      "A_minimize": {
+        "prompt": "Minimize Notepad",
+        "tools_sent": 52,
+        "tools_bytes": 25342,
+        "runs": [
+          {
+            "wall_ms": 6292.7,
+            "prompt_eval_count": 5158,
+            "eval_count": 15,
+            "prompt_eval_ms": 1806.7,
+            "load_ms": 528.3,
+            "tool_calls": [
+              "minimize_app"
+            ]
+          },
+          {
+            "wall_ms": 4985.2,
+            "prompt_eval_count": 5158,
+            "eval_count": 15,
+            "prompt_eval_ms": 326.2,
+            "load_ms": 538.9,
+            "tool_calls": [
+              "minimize_app"
+            ]
+          }
+        ],
+        "median_wall_ms": 5638.9,
+        "prompt_tokens": 5158
+      }
+    }
+  }
+}

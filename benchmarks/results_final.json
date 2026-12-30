@@ -1,0 +1,402 @@
+{
+  "label": "final",
+  "python": "3.14.6",
+  "model": "llama3.2",
+  "timestamp": "2026-12-25T21:53:43",
+  "deterministic": {
+    "A_minimize_notepad": {
+      "iterations": 10,
+      "pipeline_median_ms": 4.288,
+      "pipeline_p50_ms": 4.288,
+      "pipeline_p95_ms": 6.054,
+      "pipeline_min_ms": 4.037,
+      "pipeline_max_ms": 7.231,
+      "pipeline_samples_ms": [
+        7.231,
+        4.178,
+        4.052,
+        4.037,
+        4.196,
+        4.042,
+        4.616,
+        4.477,
+        4.415,
+        4.38
+      ],
+      "llm_calls": 0,
+      "tools_per_call": [],
+      "tools_bytes_per_call": [],
+      "prompt_tokens_est": 0,
+      "modeled_e2e_ms": 4.3,
+      "modeled_note": "pipeline_median + llm_calls*3000ms + est_prompt_tokens*0.06ms",
+      "last_stage_ms": {
+        "fastpath_detect": 0.09,
+        "preprocess": 0.15,
+        "processing": 1.52,
+        "telegram_send": 0.01
+      },
+      "last_perf": {
+        "route": "fast_path",
+        "category": "fast_path",
+        "llm_rounds": null,
+        "tools_included": null,
+        "model_loaded": null,
+        "deterministic_response": null
+      }
+    },
+    "B_list_applications": {
+      "iterations": 10,
+      "pipeline_median_ms": 4.415,
+      "pipeline_p50_ms": 4.415,
+      "pipeline_p95_ms": 4.549,
+      "pipeline_min_ms": 3.683,
+      "pipeline_max_ms": 4.566,
+      "pipeline_samples_ms": [
+        4.481,
+        4.528,
+        4.409,
+        4.566,
+        4.498,
+        4.417,
+        4.413,
+        4.05,
+        3.683,
+        4.206
+      ],
+      "llm_calls": 0,
+      "tools_per_call": [],
+      "tools_bytes_per_call": [],
+      "prompt_tokens_est": 0,
+      "modeled_e2e_ms": 4.4,
+      "modeled_note": "pipeline_median + llm_calls*3000ms + est_prompt_tokens*0.06ms",
+      "last_stage_ms": {
+        "fastpath_detect": 0.03,
+        "preprocess": 0.08,
+        "processing": 1.41,
+        "telegram_send": 0.01
+      },
+      "last_perf": {
+        "route": "fast_path",
+        "category": "fast_path",
+        "llm_rounds": null,
+        "tools_included": null,
+        "model_loaded": null,
+        "deterministic_response": null
+      }
+    },
+    "C_google_search": {
+      "iterations": 10,
+      "pipeline_median_ms": 4.623,
+      "pipeline_p50_ms": 4.623,
+      "pipeline_p95_ms": 5.049,
+      "pipeline_min_ms": 4.031,
+      "pipeline_max_ms": 5.168,
+      "pipeline_samples_ms": [
+        4.905,
+        5.168,
+        4.898,
+        4.86,
+        4.251,
+        4.126,
+        4.176,
+        4.031,
+        4.724,
+        4.522
+      ],
+      "llm_calls": 1,
+      "tools_per_call": [
+        8
+      ],
+      "tools_bytes_per_call": [
+        3183
+      ],
+      "prompt_tokens_est": 636,
+      "modeled_e2e_ms": 3042.8,
+      "modeled_note": "pipeline_median + llm_calls*3000ms + est_prompt_tokens*0.06ms",
+      "last_stage_ms": {
+        "fastpath_detect": 0.04,
+        "preprocess": 0.11,
+        "intent_routing": 0.06,
+        "llm_wait": 0.11,
+        "tool_execution": 0.72,
+        "processing": 1.9,
+        "telegram_send": 0.01
+      },
+      "last_perf": {
+        "route": "llm",
+        "category": "google_search",
+        "llm_rounds": 1,
+        "tools_included": 8,
+        "model_loaded": null,
+        "deterministic_response": true
+      }
+    },
+    "D_multistep_browser": {
+      "iterations": 10,
+      "pipeline_median_ms": 6.436,
+      "pipeline_p50_ms": 6.436,
+      "pipeline_p95_ms": 6.768,
+      "pipeline_min_ms": 5.446,
+      "pipeline_max_ms": 6.774,
+      "pipeline_samples_ms": [
+        6.521,
+        6.774,
+        6.761,
+        6.689,
+        6.553,
+        6.201,
+        6.289,
+        6.352,
+        5.546,
+        5.446
+      ],
+      "llm_calls": 3,
+      "tools_per_call": [
+        52,
+        52,
+        52
+      ],
+      "tools_bytes_per_call": [
+        25342,
+        25342,
+        25342
+      ],
+      "prompt_tokens_est": 15205,
+      "modeled_e2e_ms": 9918.7,
+      "modeled_note": "pipeline_median + llm_calls*3000ms + est_prompt_tokens*0.06ms",
+      "last_stage_ms": {
+        "fastpath_detect": 0.04,
+        "preprocess": 0.11,
+        "intent_routing": 0.03,
+        "llm_wait": 1.3,
+        "tool_execution": 0.84,
+        "processing": 3.16,
+        "telegram_send": 0.01
+      },
+      "last_perf": {
+        "route": "llm",
+        "category": "workflow",
+        "llm_rounds": 3,
+        "tools_included": 52,
+        "model_loaded": null,
+        "deterministic_response": false
+      }
+    },
+    "E_messaging_draft": {
+      "iterations": 10,
+      "pipeline_median_ms": 4.961,
+      "pipeline_p50_ms": 4.961,
+      "pipeline_p95_ms": 5.226,
+      "pipeline_min_ms": 4.76,
+      "pipeline_max_ms": 5.281,
+      "pipeline_samples_ms": [
+        5.104,
+        5.281,
+        4.925,
+        4.941,
+        4.887,
+        4.76,
+        4.982,
+        4.845,
+        5.042,
+        5.158
+      ],
+      "llm_calls": 1,
+      "tools_per_call": [
+        7
+      ],
+      "tools_bytes_per_call": [
+        3845
+      ],
+      "prompt_tokens_est": 769,
+      "modeled_e2e_ms": 3051.1,
+      "modeled_note": "pipeline_median + llm_calls*3000ms + est_prompt_tokens*0.06ms",
+      "last_stage_ms": {
+        "fastpath_detect": 0.04,
+        "preprocess": 0.11,
+        "intent_routing": 0.06,
+        "llm_wait": 0.12,
+        "tool_execution": 1.02,
+        "processing": 2.26,
+        "telegram_send": 0.01
+      },
+      "last_perf": {
+        "route": "llm",
+        "category": "telegram_web",
+        "llm_rounds": 1,
+        "tools_included": 7,
+        "model_loaded": null,
+        "deterministic_response": true
+      }
+    },
+    "F_confirmation_flow": {
+      "iterations": 10,
+      "pipeline_median_ms": 4.222,
+      "pipeline_p50_ms": 4.222,
+      "pipeline_p95_ms": 15.735,
+      "pipeline_min_ms": 3.932,
+      "pipeline_max_ms": 23.447,
+      "pipeline_samples_ms": [
+        3.954,
+        4.131,
+        23.447,
+        6.153,
+        3.932,
+        4.31,
+        4.27,
+        4.175,
+        4.169,
+        6.309
+      ],
+      "llm_calls": 1,
+      "tools_per_call": [
+        7
+      ],
+      "tools_bytes_per_call": [
+        3845
+      ],
+      "prompt_tokens_est": 769,
+      "modeled_e2e_ms": 3050.4,
+      "modeled_note": "pipeline_median + llm_calls*3000ms + est_prompt_tokens*0.06ms",
+      "confirm_median_ms": 4.733,
+      "confirm_p50_ms": 4.733,
+      "confirm_p95_ms": 7.137,
+      "confirm_min_ms": 4.391,
+      "confirm_max_ms": 8.986,
+      "confirm_samples_ms": [
+        4.719,
+        4.754,
+        8.986,
+        4.391,
+        4.865,
+        4.662,
+        4.877,
+        4.746,
+        4.537,
+        4.562
+      ],
+      "last_stage_ms": {
+        "tool_execution": 2.03,
+        "telegram_send": 0.01
+      },
+      "last_perf": {
+        "route": "confirm",
+        "category": null,
+        "llm_rounds": null,
+        "tools_included": null,
+        "model_loaded": null,
+        "deterministic_response": null
+      }
+    }
+  },
+  "components": {
+    "schema_build_and_serialize_100x_ms": 40.642,
+    "schema_build_and_serialize_per_call_ms": 0.4064,
+    "schema_count": 52,
+    "schema_json_bytes": 25342,
+    "list_windows_median_ms": 0.767,
+    "list_windows_window_count": 11,
+    "discovery_first_lookup_ms": 0.463,
+    "fastpath_command_parse_us": 28.46,
+    "fastpath_typing_parse_us": 7.9
+  },
+  "cdp_session": {
+    "iterations": 40,
+    "total_ms": 7.884,
+    "per_call_ms": 0.1971,
+    "new_connections_during_calls": 0
+  },
+  "real_ollama": {
+    "available": true,
+    "model": "llama3.2",
+    "results": {
+      "C_google_search": {
+        "prompt": "Search Google for FastAPI tutorials.",
+        "tools_sent": 8,
+        "tools_bytes": 3183,
+        "runs": [
+          {
+            "wall_ms": 27241.3,
+            "prompt_eval_count": 759,
+            "eval_count": 20,
+            "prompt_eval_ms": 21155.5,
+            "load_ms": 4188.9,
+            "tool_calls": [
+              "browser_search_google"
+            ]
+          },
+          {
+            "wall_ms": 2555.9,
+            "prompt_eval_count": 759,
+            "eval_count": 20,
+            "prompt_eval_ms": 112.3,
+            "load_ms": 547.6,
+            "tool_calls": [
+              "browser_search_google"
+            ]
+          }
+        ],
+        "median_wall_ms": 14898.6,
+        "prompt_tokens": 759
+      },
+      "E_messaging_draft": {
+        "prompt": "Write this message to Saved Messages but do not send it: JARVIS performance test.",
+        "tools_sent": 7,
+        "tools_bytes": 3845,
+        "runs": [
+          {
+            "wall_ms": 26465.1,
+            "prompt_eval_count": 855,
+            "eval_count": 27,
+            "prompt_eval_ms": 23020.2,
+            "load_ms": 554.0,
+            "tool_calls": [
+              "telegram_web_prepare_message"
+            ]
+          },
+          {
+            "wall_ms": 3428.3,
+            "prompt_eval_count": 855,
+            "eval_count": 27,
+            "prompt_eval_ms": 146.4,
+            "load_ms": 539.1,
+            "tool_calls": [
+              "telegram_web_prepare_message"
+            ]
+          }
+        ],
+        "median_wall_ms": 14946.7,
+        "prompt_tokens": 855
+      },
+      "A_minimize": {
+        "prompt": "Minimize Notepad",
+        "tools_sent": 11,
+        "tools_bytes": 5232,
+        "runs": [
+          {
+            "wall_ms": 39002.0,
+            "prompt_eval_count": 1205,
+            "eval_count": 19,
+            "prompt_eval_ms": 36371.3,
+            "load_ms": 502.4,
+            "tool_calls": [
+              "minimize_app"
+            ]
+          },
+          {
+            "wall_ms": 2876.2,
+            "prompt_eval_count": 1205,
+            "eval_count": 19,
+            "prompt_eval_ms": 159.3,
+            "load_ms": 547.1,
+            "tool_calls": [
+              "minimize_app"
+            ]
+          }
+        ],
+        "median_wall_ms": 20939.1,
+        "prompt_tokens": 1205
+      }
+    }
+  }
+}

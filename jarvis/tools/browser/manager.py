@@ -56,6 +56,12 @@ class BrowserManager:
         self._lock = threading.RLock()
         self._process: subprocess.Popen | None = None
         self.last_search_tab: str | None = None
+        # Long-lived CDP websocket per tab debugger URL. Opening a websocket and
+        # doing a handshake for every evaluate() was the dominant browser overhead.
+        self._sessions: dict[str, CDPSession] = {}
+        self._session_lock = threading.Lock()
+        self._running_checked_at = -1.0
+        self._running_ok = False
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -67,8 +73,16 @@ class BrowserManager:
             return None
         return data if isinstance(data, Mapping) else None
 
-    def is_running(self) -> bool:
-        return self.version() is not None
+    def is_running(self, *, force: bool = False) -> bool:
+        """True when the debugger answers. A positive answer is cached for 1s."""
+
+        now = time.monotonic()
+        if not force and self._running_ok and (now - self._running_checked_at) < 1.0:
+            return True
+        ok = self.version() is not None
+        self._running_ok = ok
+        self._running_checked_at = now
+        return ok
 
     def ensure_running(self) -> None:
         """Attach to the automation browser, launching it if necessary."""
@@ -106,10 +120,10 @@ class BrowserManager:
 
             deadline = time.monotonic() + max(1.0, self.settings.browser_launch_timeout_s)
             while time.monotonic() < deadline:
-                if self.is_running():
+                if self.is_running(force=True):
                     log.info("browser_ready", port=self.port)
                     return
-                time.sleep(0.25)
+                time.sleep(0.1)
             raise BrowserUnavailable(
                 f"Chrome started but its debugger did not answer on 127.0.0.1:{self.port}"
             )
@@ -204,7 +218,71 @@ class BrowserManager:
     # CDP sessions
     # ------------------------------------------------------------------
     def session(self, page: PageInfo) -> CDPSession:
+        """Create a fresh one-off session (kept for compatibility)."""
+
         return CDPSession(page.ws_url, timeout_s=self.settings.browser_action_timeout_s)
+
+    def _session_for(self, page: PageInfo) -> CDPSession:
+        with self._session_lock:
+            existing = self._sessions.get(page.ws_url)
+            if existing is not None:
+                return existing
+        created = CDPSession(page.ws_url, timeout_s=self.settings.browser_action_timeout_s)
+        with self._session_lock:
+            existing = self._sessions.setdefault(page.ws_url, created)
+        if existing is not created:
+            created.close()
+            return existing
+        return created
+
+    def _drop_session(self, page: PageInfo, session: CDPSession) -> None:
+        with self._session_lock:
+            if self._sessions.get(page.ws_url) is session:
+                self._sessions.pop(page.ws_url, None)
+        try:
+            session.close()
+        except Exception:
+            pass
+
+    def close_sessions(self) -> None:
+        with self._session_lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for session in sessions:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+    def _cdp(
+        self,
+        page: PageInfo,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Send one CDP command on the reused session, reconnecting once."""
+
+        timeout = timeout_s or self.settings.browser_action_timeout_s
+        last_error: BrowserError | None = None
+        for attempt in range(2):
+            session = self._session_for(page)
+            try:
+                return session.send(method, params, timeout_s=timeout)
+            except CDPCommandError as exc:
+                if exc.code == "timeout":
+                    # A late response on a half-dead socket could desynchronise the
+                    # next command; drop it so the next call starts clean.
+                    self._drop_session(page, session)
+                raise
+            except BrowserUnavailable as exc:
+                self._drop_session(page, session)
+                last_error = exc
+                if attempt == 0:
+                    continue
+                raise
+        raise last_error or BrowserUnavailable("browser debugger connection failed")
 
     def evaluate(
         self,
@@ -215,16 +293,16 @@ class BrowserManager:
         timeout_s: float | None = None,
     ) -> Any:
         timeout = timeout_s or self.settings.browser_action_timeout_s
-        with self.session(page) as session:
-            result = session.send(
-                "Runtime.evaluate",
-                {
-                    "expression": expression,
-                    "returnByValue": True,
-                    "awaitPromise": await_promise,
-                },
-                timeout_s=timeout,
-            )
+        result = self._cdp(
+            page,
+            "Runtime.evaluate",
+            {
+                "expression": expression,
+                "returnByValue": True,
+                "awaitPromise": await_promise,
+            },
+            timeout_s=timeout,
+        )
         if result.get("exceptionDetails"):
             details = result["exceptionDetails"]
             text = details.get("text") or ""
@@ -282,14 +360,13 @@ class BrowserManager:
                 state = None
             if state == "complete":
                 return True
-            time.sleep(0.15)
+            time.sleep(0.05)
         return False
 
     def navigate(self, page: PageInfo, url: str, *, timeout_s: float | None = None) -> PageInfo:
         timeout = timeout_s or self.settings.browser_action_timeout_s
         old_url = page.url
-        with self.session(page) as session:
-            result = session.send("Page.navigate", {"url": url}, timeout_s=timeout)
+        result = self._cdp(page, "Page.navigate", {"url": url}, timeout_s=timeout)
         error_text = str(result.get("errorText") or "")
         if error_text and error_text != "net::ERR_ABORTED":
             raise BrowserError(f"navigation to {url} failed: {error_text}",
@@ -310,7 +387,7 @@ class BrowserManager:
                 href = str(state.get("href") or "")
                 if href and (href != old_url or old_url in ("", "about:blank") or href == url):
                     return page
-            time.sleep(0.15)
+            time.sleep(0.05)
         raise BrowserError(f"page did not finish loading {url} within {timeout:.0f}s",
                            code="navigation_timeout")
 
@@ -320,7 +397,7 @@ class BrowserManager:
         expression: str,
         *,
         timeout_s: float | None = None,
-        interval_s: float = 0.25,
+        interval_s: float = 0.1,
     ) -> Any:
         """Poll a JS expression until it returns a truthy value; None on timeout."""
 
@@ -338,15 +415,23 @@ class BrowserManager:
         return None
 
     def page_info(self, page: PageInfo) -> dict[str, Any]:
+        """Title and URL in ONE evaluate round trip instead of two."""
+
         try:
-            title = self.evaluate(page, "document.title", await_promise=False, timeout_s=3.0)
+            data = self.evaluate(
+                page,
+                "({title: document.title, url: location.href})",
+                await_promise=False,
+                timeout_s=3.0,
+            )
+            if isinstance(data, Mapping):
+                return {
+                    "title": str(data.get("title") or ""),
+                    "url": str(data.get("url") or ""),
+                }
         except BrowserError:
-            title = page.title
-        try:
-            url = self.evaluate(page, "location.href", await_promise=False, timeout_s=3.0)
-        except BrowserError:
-            url = page.url
-        return {"title": str(title or ""), "url": str(url or "")}
+            pass
+        return {"title": page.title, "url": page.url}
 
     def find_search_page(self) -> PageInfo | None:
         pages = self.pages()
@@ -376,4 +461,10 @@ def get_browser_manager(settings: Settings | None = None) -> BrowserManager:
 def reset_browser_manager() -> None:
     global _manager
     with _manager_lock:
+        previous = _manager
         _manager = None
+    if previous is not None:
+        try:
+            previous.close_sessions()
+        except Exception:
+            pass

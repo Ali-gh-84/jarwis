@@ -83,11 +83,19 @@ class Settings:
     allow_open_access: bool = False
 
     # --- llm --------------------------------------------------------------
-    ollama_model: str = "llama3.2"
+    ollama_model: str = "qwen3.5:latest" # llama3.2
     ollama_num_ctx: int = 8192
     ollama_timeout_s: float = 120.0
     llm_retries: int = 2
     max_tool_rounds: int = 4
+    # --- performance (Phase 3) -------------------------------------------
+    ollama_keep_alive: str = "5m"
+    ollama_num_predict: int = 1024
+    enable_model_warmup: bool = True
+    enable_performance_logging: bool = True
+    browser_wait_timeout_s: float = 6.0
+    tool_routing_enabled: bool = True
+    fastpath_enabled: bool = True
 
     # --- tool execution ---------------------------------------------------
     tool_timeout_s: float = 20.0
@@ -183,6 +191,13 @@ class Settings:
             ollama_timeout_s=get_float("JARVIS_OLLAMA_TIMEOUT", 120.0),
             llm_retries=get_int("JARVIS_LLM_RETRIES", 2),
             max_tool_rounds=get_int("JARVIS_MAX_TOOL_ROUNDS", 4),
+            ollama_keep_alive=get("JARVIS_OLLAMA_KEEP_ALIVE") or "5m",
+            ollama_num_predict=get_int("JARVIS_OLLAMA_NUM_PREDICT", 1024),
+            enable_model_warmup=get_bool("JARVIS_ENABLE_MODEL_WARMUP", True),
+            enable_performance_logging=get_bool("JARVIS_ENABLE_PERFORMANCE_LOGGING", True),
+            browser_wait_timeout_s=get_float("JARVIS_BROWSER_WAIT_TIMEOUT", 6.0),
+            tool_routing_enabled=get_bool("JARVIS_TOOL_ROUTING_ENABLED", True),
+            fastpath_enabled=get_bool("JARVIS_FASTPATH_ENABLED", True),
             tool_timeout_s=get_float("JARVIS_TOOL_TIMEOUT", 20.0),
             app_launch_timeout_s=get_float("JARVIS_APP_LAUNCH_TIMEOUT", 10.0),
             focus_attempts=get_int("JARVIS_FOCUS_ATTEMPTS", 3),
@@ -279,6 +294,11 @@ class Settings:
             "max_tool_rounds": self.max_tool_rounds,
             "typing_method": self.typing_method,
             "fast_typing": self.fast_typing_enabled,
+            "fastpath": self.fastpath_enabled,
+            "tool_routing": self.tool_routing_enabled,
+            "keep_alive": self.ollama_keep_alive,
+            "num_predict": self.ollama_num_predict,
+            "performance_logging": self.enable_performance_logging,
             # Not named "authorization": the logger redacts any field whose name
             # looks like a credential (Authorization header).
             "access_policy": self.authorization_model(),

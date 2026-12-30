@@ -43,6 +43,9 @@ class CDPCommandError(BrowserError):
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+# One opener (no proxy, localhost only) reused for every local CDP HTTP call.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 def http_json(
     port: int,
@@ -61,9 +64,8 @@ def http_json(
 
     url = f"http://127.0.0.1:{int(port)}{path}"
     request = urllib.request.Request(url, method=method)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(request, timeout=timeout_s) as response:
+        with _OPENER.open(request, timeout=timeout_s) as response:
             body = response.read().decode("utf-8", "replace")
     except Exception as exc:
         raise BrowserUnavailable(f"browser debug endpoint not reachable: {exc}") from exc

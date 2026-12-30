@@ -108,6 +108,11 @@ class Executor:
 
         self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="jarvis-tool")
         self._pool_lock = threading.Lock()
+        # Model-facing schemas are built and stripped once, not per request.
+        self._schema_by_name: dict[str, dict[str, Any]] = {
+            name: spec.ollama_schema() for name, spec in self._specs.items()
+        }
+        self._schema_list: list[dict[str, Any]] = list(self._schema_by_name.values())
 
     # ------------------------------------------------------------------
     @property
@@ -115,7 +120,14 @@ class Executor:
         return dict(self._specs)
 
     def schemas(self) -> list[dict[str, Any]]:
-        return [spec.ollama_schema() for spec in self._specs.values()]
+        return list(self._schema_list)
+
+    def schemas_for(self, names: Iterable[str] | None) -> list[dict[str, Any]]:
+        """Return cached schemas for a subset of tools (unknown names ignored)."""
+
+        if names is None:
+            return list(self._schema_list)
+        return [self._schema_by_name[name] for name in names if name in self._schema_by_name]
 
     def tool_names(self) -> list[str]:
         return list(self._specs)

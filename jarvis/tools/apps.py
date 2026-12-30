@@ -139,7 +139,7 @@ def switch_to_app(app: str) -> ToolResult:
             data={"app": app},
         )
 
-    window = win.focus(app)
+    window = win.focus(app, windows=windows)
     if window is None or not win.is_foreground(app, window=window):
         return ToolResult.fail(
             action,

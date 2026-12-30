@@ -27,6 +27,7 @@ before the schema is sent to Ollama.
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from typing import Any, Mapping
 
 from jarvis.core.errors import ToolValidationError
@@ -76,6 +77,7 @@ _TRUE = {"true", "1", "yes", "on", "y", "بله", "درست"}
 _FALSE = {"false", "0", "no", "off", "n", "خیر", "غلط"}
 
 
+@lru_cache(maxsize=1)
 def keyboard_keys() -> frozenset[str]:
     try:  # pragma: no cover - depends on the GUI stack being importable
         import pyautogui

@@ -58,10 +58,24 @@ def extract_trailing_enter(text: str) -> tuple[str, bool]:
     return stripped, True
 
 
+# Requests that start with "write" but are clearly about composing a message to a
+# recipient (or explicitly asking NOT to send) must never be typed into whatever
+# window happens to be focused; they belong to the messaging agent tools.
+_MESSAGING_REQUEST = re.compile(
+    r"(?:\bsaved\s+messages\b|\bmessage\s+to\b|\bdo\s+not\s+send\b|\bdon'?t\s+send\b"
+    r"|\bwithout\s+sending\b|\b(?:پیام|مسیج)\b[\s\S]{0,40}(?:نفرست|نویس)"
+    r"|\bبه\s+[^\n]{1,40}\s+پیام\s+(?:بنویس|بده))",
+    re.IGNORECASE,
+)
+
+
 def parse_direct_typing_command(user_input: str) -> dict[str, Any] | None:
     """Return ``{"text": ..., "press_enter": bool}`` for a plain typing request."""
 
     if not user_input:
+        return None
+
+    if _MESSAGING_REQUEST.search(user_input):
         return None
 
     match = _COMMAND_PATTERN.match(user_input)
@@ -79,3 +93,176 @@ def parse_direct_typing_command(user_input: str) -> dict[str, Any] | None:
         return None
 
     return {"text": text, "press_enter": press_enter}
+
+
+# ---------------------------------------------------------------------------
+# Deterministic command fast path (Phase 3)
+#
+# Simple, unambiguous commands are mapped to exactly one tool call here and then
+# executed through the SAME executor pipeline as the agent (validation, permission
+# checks, timeout, verification, logging). Only LOW/MEDIUM tools that never require
+# confirmation are included, so the fast path can never execute a sensitive action.
+# Anything ambiguous or unknown returns None and goes to the general agent.
+# ---------------------------------------------------------------------------
+
+_MAX_FASTPATH_CHARS = 120
+
+_LIST_APPS_PATTERNS = (
+    re.compile(
+        r"^(?:please\s+)?(?:show(?:\s+me)?(?:\s+all)?|list(?:\s+all)?)\s+"
+        r"(?:the\s+)?running\s+(?:applications?|apps?|programs?)\s*[.!]?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:please\s+)?(?:show(?:\s+me)?|list)\s+(?:all\s+)?(?:open\s+)?"
+        r"(?:applications?|apps?|programs?)(?:\s+that\s+are\s+running)?\s*[.!]?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:لطفا\s+)?(?:همه\s*ی\s*)?(?:برنامه(?:[\s\u200c]*(?:ها|های|ی))?"
+        r"|اپ(?:[\s\u200c]*(?:ها|های|ی))?)\s*(?:در\s*حال\s*اجرا|باز)"
+        r"\s*(?:را\s*)?(?:نشان\s*بده|نشون\s*بده|لیست\s*کن|بگو)?\s*[.!؟?]*$",
+        re.IGNORECASE,
+    ),
+)
+
+_APP_STATE_EN = re.compile(
+    r"^(?:please\s+)?(?P<verb>minimi[sz]e|maximi[sz]e|restore|switch\s+to|focus)\s+"
+    r"(?:the\s+)?(?P<app>[A-Za-z0-9][A-Za-z0-9 ._+\-]{0,38}?)"
+    r"(?:\s+(?:window|app|application))?\s*[.!]?$",
+    re.IGNORECASE,
+)
+
+_APP_STATE_FA = re.compile(
+    r"^(?:لطفا\s+)?(?:پنجره(?:[\s\u200c]*ی)?\s+)?(?P<app>[^\s،,.;؛!?]"
+    r"[^،,.;؛!?]{0,38}?)\s+را\s+(?P<verb>کوچک|بزرگ|بازگردان|بازگردون|"
+    r"به\s*حالت\s*عادی\s*برگردان|سوییچ|فعال)\s*(?:کن|بکن)\s*[.!؟?]*$",
+    re.IGNORECASE,
+)
+
+_TAB_LIST_PATTERNS = (
+    re.compile(
+        r"^(?:please\s+)?(?:show(?:\s+me)?|list(?:\s+all)?)\s+(?:the\s+)?"
+        r"(?:open\s+)?(?:browser\s+)?tabs?\s*[.!]?$",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^what\s+tabs?\s+are\s+open\s*\??$", re.IGNORECASE),
+    re.compile(
+        r"^(?:لطفا\s+)?(?:(?:همه\s*ی\s*)?تب(?:[\s\u200c]*(?:ها|های|ی))"
+        r"(?:\s*مرورگر)?\s*(?:را\s*)?(?:نشان\s*بده|نشون\s*بده|لیست\s*کن)?"
+        r"|لیست\s*تب(?:[\s\u200c]*(?:ها|های|ی))?(?:\s*مرورگر)?)"
+        r"\s*[.!؟?]*$",
+        re.IGNORECASE,
+    ),
+)
+
+_MOUSE_POSITION_PATTERNS = (
+    re.compile(
+        r"^(?:please\s+)?(?:get|show|read|what(?:'s|\s+is))\s+(?:the\s+|my\s+)?"
+        r"(?:mouse|cursor)(?:\s+position|\s+location)?\s*\??$",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^where\s+is\s+the\s+(?:mouse|cursor)\s*\??$", re.IGNORECASE),
+    re.compile(
+        r"^(?:لطفا\s+)?(?:موقعیت|مکان)\s+(?:موس|ماوس)\s*(?:را\s*)?"
+        r"(?:نشان\s*بده|بگو)?\s*[.!؟?]*$",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^(?:موس|ماوس)\s*کجاست\s*[؟?]*$", re.IGNORECASE),
+)
+
+_SCREENSHOT_PATTERNS = (
+    re.compile(r"^(?:please\s+)?(?:take\s+)?(?:a\s+)?screen\s*shot\s*[.!]?$", re.IGNORECASE),
+    re.compile(
+        r"^(?:لطفا\s+)?(?:از\s+صفحه(?:[\s\u200c]*ی)?\s*)?"
+        r"(?:اسکرین[\s\u200c]*شات|عکس\s+از\s+صفحه)\s*(?:بگیر|بساز|بنداز)?\s*[.!؟?]*$",
+        re.IGNORECASE,
+    ),
+)
+
+_VERB_TOOLS = {
+    "minimize": "minimize_app",
+    "minimise": "minimize_app",
+    "maximize": "maximize_app",
+    "maximise": "maximize_app",
+    "restore": "restore_app",
+    "switch to": "switch_to_app",
+    "focus": "switch_to_app",
+    "کوچک": "minimize_app",
+    "بزرگ": "maximize_app",
+    "بازگردان": "restore_app",
+    "بازگردون": "restore_app",
+    "سوییچ": "switch_to_app",
+    "فعال": "switch_to_app",
+}
+
+
+def _canonical_app(raw: str) -> str | None:
+    """Only known applications enter the fast path; unknown names go to the agent."""
+
+    candidate = (raw or "").strip()
+    if not candidate or len(candidate) > 40:
+        return None
+    if re.search(r"[،,;؛]|\band\b|\bthen\b|\bو\b", candidate, re.IGNORECASE):
+        return None
+    try:
+        from jarvis.core.windows import resolve_app_key
+
+        return resolve_app_key(candidate)
+    except Exception:
+        return None
+
+
+def _verb_tool(verb: str) -> str | None:
+    key = re.sub(r"\s+", " ", (verb or "").strip().lower())
+    if key in _VERB_TOOLS:
+        return _VERB_TOOLS[key]
+    if "برگردان" in key:
+        return "restore_app"
+    return None
+
+
+def parse_command(user_input: str) -> dict[str, Any] | None:
+    """Map a short, unambiguous command to one tool call.
+
+    Returns ``{"tool": name, "args": {...}}`` or ``None``. Never returns a tool
+    that requires confirmation or that is HIGH risk.
+    """
+
+    if not user_input:
+        return None
+    text = user_input.strip()
+    if not text or len(text) > _MAX_FASTPATH_CHARS:
+        return None
+
+    for pattern in _LIST_APPS_PATTERNS:
+        if pattern.match(text):
+            return {"tool": "list_applications", "args": {}}
+
+    for pattern in _TAB_LIST_PATTERNS:
+        if pattern.match(text):
+            return {"tool": "browser_list_tabs", "args": {}}
+
+    for pattern in _MOUSE_POSITION_PATTERNS:
+        if pattern.match(text):
+            return {"tool": "get_mouse_position", "args": {}}
+
+    for pattern in _SCREENSHOT_PATTERNS:
+        if pattern.match(text):
+            return {"tool": "take_screenshot", "args": {}}
+
+    match = _APP_STATE_EN.match(text)
+    if match:
+        tool = _verb_tool(match.group("verb"))
+        app = _canonical_app(match.group("app"))
+        if tool and app:
+            return {"tool": tool, "args": {"app": app}}
+
+    match = _APP_STATE_FA.match(text)
+    if match:
+        tool = _verb_tool(match.group("verb"))
+        app = _canonical_app(match.group("app"))
+        if tool and app:
+            return {"tool": tool, "args": {"app": app}}
+
+    return None

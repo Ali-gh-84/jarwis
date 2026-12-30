@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 import asyncio
+import time
 
 from telegram import Update
 from telegram.ext import (
@@ -30,14 +31,21 @@ from telegram.ext import (
     filters,
 )
 
-from jarvis.agent import Agent, FALLBACK_EMPTY, render_failures, render_success
+from jarvis.agent import (
+    Agent,
+    FALLBACK_EMPTY,
+    render_confirmations,
+    render_failures,
+    render_success,
+)
 from jarvis.config.settings import Settings, get_settings
 from jarvis.core.confirmations import ConfirmationStore
 from jarvis.core.context import ToolContext
 from jarvis.core.executor import Executor
 from jarvis.core.logger import JsonlLogger, get_logger, new_request_id, safe_print
+from jarvis.core.perf import RequestProfiler, log_performance
 from jarvis.core.result import ToolResult
-from jarvis.fastpath import parse_direct_typing_command
+from jarvis.fastpath import parse_command, parse_direct_typing_command
 
 TELEGRAM_MAX_MESSAGE = 4000
 MAX_TRACKED_CHATS = 50
@@ -137,6 +145,18 @@ class JarvisBot:
         for start in range(0, len(message), TELEGRAM_MAX_MESSAGE):
             await update.message.reply_text(message[start:start + TELEGRAM_MAX_MESSAGE])
 
+    async def _send_typing(self, update: Update, chat_id: int) -> None:
+        """Fire-and-forget typing indicator: it must never delay real work."""
+
+        try:
+            if update.message is None:
+                return
+            await update.message.chat.send_action(action="typing")
+        except asyncio.CancelledError:  # pragma: no cover - loop shutdown
+            return
+        except Exception as exc:  # never fail a request for a cosmetic indicator
+            self.log.warning("typing_indicator_failed", chat_id=chat_id, error=str(exc))
+
     async def _send_screenshots(self, update: Update, results: list[ToolResult]) -> None:
         for result in results:
             if result.action != "take_screenshot" or not result.success:
@@ -229,12 +249,13 @@ class JarvisBot:
 
         action = outcome.action
         request_id = new_request_id()
+        profiler = RequestProfiler(request_id)
         tool_context = ToolContext(
             request_id=request_id,
             chat_id=int(chat_id),
             request_text=f"/confirm {action_id}",
             source="command",
-            metadata={"confirmed_action_id": action_id},
+            metadata={"confirmed_action_id": action_id, "perf": profiler},
         )
         self.log.info(
             "confirmation_accepted",
@@ -244,6 +265,7 @@ class JarvisBot:
             action_id=action_id,
         )
 
+        tool_started = time.perf_counter()
         try:
             result = await asyncio.to_thread(
                 self.executor.run, action.tool_name, action.arguments, tool_context
@@ -255,17 +277,37 @@ class JarvisBot:
                 action_id=action_id,
                 error=str(exc),
             )
+            profiler.since("tool_execution", tool_started)
+            profiler.fact("route", "confirm")
+            profiler.fact("model", self.settings.ollama_model)
+            profiler.fact("tool_names", [action.tool_name])
+            profiler.fact("success", False)
+            profiler.fact("error_code", exc.__class__.__name__)
+            log_performance(
+                self.log, profiler, enabled=self.settings.enable_performance_logging
+            )
             await update.message.reply_text(
                 f"❌ اجرای عملیات تأییدشده ناموفق بود: {exc.__class__.__name__}: {exc}"
             )
             return
 
+        profiler.since("tool_execution", tool_started)
         text = render_success([result]) if result.success else render_failures([result])
+        send_started = time.perf_counter()
         try:
             await self._send_text(update, text)
             await self._send_screenshots(update, [result])
         except Exception as exc:
             self.log.error("reply_failed", request_id=request_id, error=str(exc))
+        profiler.since("telegram_send", send_started)
+        profiler.fact("route", "confirm")
+        profiler.fact("model", self.settings.ollama_model)
+        profiler.fact("tool_names", [action.tool_name])
+        profiler.fact("success", result.success)
+        profiler.fact("timeout", "timeout" in str(result.error_code or ""))
+        if result.error_code:
+            profiler.fact("error_code", result.error_code)
+        log_performance(self.log, profiler, enabled=self.settings.enable_performance_logging)
 
     async def cancel_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_id = update.effective_chat.id if update.effective_chat else None
@@ -299,6 +341,7 @@ class JarvisBot:
     # Messages
     # ------------------------------------------------------------------
     async def message_handler(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        received = time.perf_counter()
         if update.message is None or update.effective_chat is None:
             return
 
@@ -312,23 +355,35 @@ class JarvisBot:
         if not user_input.strip():
             return
 
-        session = self.session(chat_id)
-        try:
-            await update.message.chat.send_action(action="typing")
-        except Exception as exc:  # never fail a request for a cosmetic indicator
-            self.log.warning("typing_indicator_failed", chat_id=chat_id, error=str(exc))
-
-        parsed = (
-            parse_direct_typing_command(user_input)
-            if self.settings.fast_typing_enabled
-            else None
-        )
-
-        source = "fast_path" if parsed else "llm"
         request_id = new_request_id()
+        profiler = RequestProfiler(request_id, started=received)
+        session = self.session(chat_id)
+
+        # Fast path detection is pure string parsing and never touches the model.
+        fast_started = time.perf_counter()
+        plan: dict[str, Any] | None = None
+        parsed_typing: dict[str, Any] | None = None
+        if self.settings.fastpath_enabled:
+            if self.settings.fast_typing_enabled:
+                parsed_typing = parse_direct_typing_command(user_input)
+                if parsed_typing:
+                    plan = {
+                        "tool": "type_text",
+                        "args": {
+                            "text": parsed_typing["text"],
+                            "press_enter": parsed_typing["press_enter"],
+                        },
+                        "typing": True,
+                    }
+            if plan is None:
+                plan = parse_command(user_input)
+        profiler.since("fastpath_detect", fast_started)
+
+        source = "fast_path" if plan else "llm"
         tool_context = ToolContext.create(
             request_id, chat_id=chat_id, request_text=user_input, source=source
         )
+        tool_context.metadata["perf"] = profiler
 
         self.log.info(
             "user_request",
@@ -338,30 +393,51 @@ class JarvisBot:
             text=user_input,
         )
 
+        # The typing indicator used to be awaited before any work started, adding a
+        # Telegram round trip to every request. It now runs in the background, and is
+        # skipped entirely for fast-path commands that finish in milliseconds.
+        typing_task: asyncio.Task | None = None
+        if plan is None:
+            typing_task = asyncio.create_task(self._send_typing(update, chat_id))
+
+        profiler.since("preprocess", received)
+        work_started = time.perf_counter()
         try:
             async with session.lock:
-                if parsed:
+                if plan:
                     result = await asyncio.to_thread(
                         self.executor.run,
-                        "type_text",
-                        {"text": parsed["text"], "press_enter": parsed["press_enter"]},
+                        plan["tool"],
+                        plan["args"],
                         tool_context,
                     )
                     results = [result]
-                    text = (
-                        render_success(results)
-                        if result.success
-                        else render_failures(results)
-                    )
-                    self.log.info(
-                        "fast_path_typing",
-                        request_id=request_id,
-                        chat_id=chat_id,
-                        press_enter=parsed["press_enter"],
-                        success=result.success,
-                        verified=result.verified,
-                        text=parsed["text"],
-                    )
+                    if result.error_code == "confirmation_required":
+                        text = render_confirmations(results)
+                    elif result.success:
+                        text = render_success(results)
+                    else:
+                        text = render_failures(results)
+                    if parsed_typing is not None:
+                        self.log.info(
+                            "fast_path_typing",
+                            request_id=request_id,
+                            chat_id=chat_id,
+                            press_enter=parsed_typing["press_enter"],
+                            success=result.success,
+                            verified=result.verified,
+                            text=parsed_typing["text"],
+                        )
+                    else:
+                        self.log.info(
+                            "fast_path_command",
+                            request_id=request_id,
+                            chat_id=chat_id,
+                            tool=plan["tool"],
+                            success=result.success,
+                            verified=result.verified,
+                            error_code=result.error_code,
+                        )
                 else:
                     reply = await asyncio.to_thread(
                         self.agent.handle, user_input, session.history, tool_context
@@ -382,16 +458,46 @@ class JarvisBot:
                 error=str(exc),
                 error_type=exc.__class__.__name__,
             )
+            profiler.since("processing", work_started)
+            profiler.fact("route", source)
+            profiler.fact("model", self.settings.ollama_model)
+            profiler.fact("success", False)
+            profiler.fact("error_code", exc.__class__.__name__)
+            log_performance(
+                self.log, profiler, enabled=self.settings.enable_performance_logging
+            )
             await update.message.reply_text(
                 f"❌ خطا در اجرای درخواست: {exc.__class__.__name__}: {exc}"
             )
             return
 
+        profiler.since("processing", work_started)
+
+        send_started = time.perf_counter()
         try:
             await self._send_text(update, text)
             await self._send_screenshots(update, results)
         except Exception as exc:
             self.log.error("reply_failed", request_id=request_id, error=str(exc))
+        profiler.since("telegram_send", send_started)
+        # The typing task is intentionally left to finish on its own; cancelling it
+        # mid-request would abort the indicator while Telegram is still handling it.
+        _ = typing_task
+
+        profiler.fact("route", source)
+        profiler.fact("model", self.settings.ollama_model)
+        if plan:
+            profiler.fact("category", "fast_path")
+            profiler.fact("tool_names", [plan["tool"]])
+            profiler.fact(
+                "success",
+                bool(results) and (results[0].success or results[0].error_code == "confirmation_required"),
+            )
+            code = results[0].error_code if results else None
+            if code:
+                profiler.fact("error_code", code)
+            profiler.fact("timeout", bool(code and "timeout" in str(code)))
+        log_performance(self.log, profiler, enabled=self.settings.enable_performance_logging)
 
     # ------------------------------------------------------------------
     # Application

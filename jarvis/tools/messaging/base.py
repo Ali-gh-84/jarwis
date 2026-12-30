@@ -486,6 +486,52 @@ def _header_js(spec: MessengerSpec) -> str:
     )
 
 
+def _header_matches_selected(header: Any, selected: Mapping[str, Any]) -> bool:
+    """True once the conversation header shows the selected contact."""
+
+    if not isinstance(header, Mapping):
+        return False
+    blob = " ".join(
+        str(header.get(key) or "") for key in ("title", "text", "username")
+    ).lower()
+    if not blob.strip():
+        return False
+    for key in ("title", "name", "username"):
+        value = str(selected.get(key) or "").strip().lower()
+        if not value:
+            continue
+        if value in blob or value.lstrip("@") in blob:
+            return True
+    return False
+
+
+def _wait_for_header(
+    manager: browser_manager.BrowserManager,
+    spec: MessengerSpec,
+    page: PageInfo,
+    selected: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Condition-based wait for the conversation to switch (replaces sleep(0.6))."""
+
+    wait_s = max(
+        0.3,
+        min(
+            float(getattr(manager.settings, "messaging_wait_s", 6.0)),
+            float(getattr(manager.settings, "browser_wait_timeout_s", 6.0)),
+        ),
+    )
+    deadline = time.monotonic() + wait_s
+    header: Any = None
+    while True:
+        header = manager.evaluate(page, _header_js(spec), await_promise=False)
+        if _header_matches_selected(header, selected):
+            break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.1)
+    return dict(header) if isinstance(header, Mapping) else {}
+
+
 def _open_conversation_in_page(
     manager: browser_manager.BrowserManager,
     spec: MessengerSpec,
@@ -521,14 +567,12 @@ def _open_conversation_in_page(
                 action, "باز کردن گفتگو ناموفق بود: آیتم مخاطب پیدا نشد.",
                 error_code="conversation_not_opened",
             )
-        time.sleep(0.6)
-        header = manager.evaluate(page, _header_js(spec), await_promise=False)
+        header = _wait_for_header(manager, spec, page, selected)
     except BrowserError as exc:
         return None, ToolResult.fail(
             action, f"باز کردن گفتگو ناموفق بود: {exc.message}", error_code=exc.code
         )
 
-    header = dict(header) if isinstance(header, Mapping) else {}
     text_blob = (str(header.get("text") or "") + " " + str(selected.get("text") or "")).lower()
     is_group = bool(
         re.search(r"\b\d[\d\s,]*\s*(members?|subscribers?)\b|عضو|اعضا|دنبال‌کننده", text_blob)
@@ -832,6 +876,7 @@ def send_message(
         verify_js = _bubble_match_js(spec, str(message))
         verified_count = 0
         deadline = time.monotonic() + manager.settings.messaging_wait_s
+        interval_s = 0.05
         while time.monotonic() < deadline:
             current_raw = manager.evaluate(page, verify_js, await_promise=False)
             try:
@@ -841,7 +886,8 @@ def send_message(
             if current > before:
                 verified_count = current
                 break
-            time.sleep(0.25)
+            time.sleep(interval_s)
+            interval_s = min(0.2, interval_s * 1.5)
     except BrowserError as exc:
         return ToolResult.fail(
             action,

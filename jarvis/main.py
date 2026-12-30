@@ -15,8 +15,9 @@ Startup order matters:
 from __future__ import annotations
 
 import sys
+import threading
 
-from jarvis.agent import Agent, health_check
+from jarvis.agent import Agent, health_check, warm_up_model
 from jarvis.config.settings import Settings
 from jarvis.core import windows as win
 from jarvis.core.confirmations import ConfirmationStore
@@ -89,6 +90,16 @@ def run() -> int:
     safe_print(f"Tools registered ({len(executor.tool_names())}): {', '.join(executor.tool_names())}")
     safe_print(BANNER)
 
+    if settings.enable_model_warmup:
+        # Optional one-shot warm-up in a daemon thread: it loads the model and keeps
+        # it resident (keep_alive) without delaying Telegram readiness.
+        threading.Thread(
+            target=_warmup_worker,
+            args=(settings, logger),
+            name="jarvis-model-warmup",
+            daemon=True,
+        ).start()
+
     try:
         run_bot(bot)
     except KeyboardInterrupt:  # pragma: no cover - interactive shutdown
@@ -98,6 +109,17 @@ def run() -> int:
         logger.info("shutdown")
 
     return 0
+
+
+def _warmup_worker(settings: Settings, logger: object) -> None:
+    result = warm_up_model(settings)
+    try:
+        if result.get("ok"):
+            logger.info("model_warmup", **result)  # type: ignore[attr-defined]
+        else:
+            logger.warning("model_warmup_failed", **result)  # type: ignore[attr-defined]
+    except Exception:
+        pass
 
 
 def main() -> None:

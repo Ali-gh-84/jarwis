@@ -21,6 +21,7 @@ Two gaps in the previous implementation are closed here:
 from __future__ import annotations
 
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Sequence
@@ -30,7 +31,15 @@ from jarvis.core.context import ToolContext
 from jarvis.core.errors import LLMError, LLMTimeout, LLMUnavailable
 from jarvis.core.executor import Executor
 from jarvis.core.logger import JsonlLogger, get_logger, new_request_id
+from jarvis.core.perf import RequestProfiler, log_performance
 from jarvis.core.result import ToolResult
+from jarvis.core.router import (
+    GENERAL,
+    TERMINAL_TOOLS,
+    RouteDecision,
+    classify_request,
+    resolve_tool_schemas,
+)
 
 SYSTEM_PROMPT = """
 You are JARVIS, a local Windows computer assistant. The user talks to you through
@@ -163,6 +172,10 @@ class AgentReply:
     rounds: int = 0
 
     pending: bool = False
+    category: str = ""
+    tools_included: int = 0
+    model_loaded: bool | None = None
+    deterministic: bool = False
 
     @property
     def unverified(self) -> list[ToolResult]:
@@ -172,6 +185,8 @@ class AgentReply:
         return {
             "rounds": self.rounds,
             "failed": self.failed,
+            "category": self.category,
+            "tools_included": self.tools_included,
             "tools": [
                 {
                     "action": item.action,
@@ -190,29 +205,75 @@ class AgentReply:
 # ---------------------------------------------------------------------------
 
 
+_client_cache: dict[tuple[int, float], tuple[Any, Any]] = {}
+_client_lock = threading.Lock()
+
+
+def _get_ollama_client(module: Any, timeout_s: float) -> Any:
+    """Return a reused HTTP client per (ollama module object, timeout).
+
+    The previous implementation created a new client - and therefore a new HTTP
+    connection pool - for every model call. The cache stores the module object
+    itself so id() reuse after garbage collection can never return a stale client
+    (tests install a fresh fake ``ollama`` module per test).
+    """
+
+    key = (id(module), float(timeout_s))
+    with _client_lock:
+        cached = _client_cache.get(key)
+        if cached is not None and cached[0] is module:
+            return cached[1]
+        if len(_client_cache) > 8:
+            _client_cache.clear()
+        client = module.Client(timeout=timeout_s)
+        _client_cache[key] = (module, client)
+        return client
+
+
+def clear_client_cache() -> None:
+    with _client_lock:
+        _client_cache.clear()
+
+
+def _ollama_options(settings: Settings, *, num_predict: int | None = None) -> dict[str, Any]:
+    options: dict[str, Any] = {
+        "num_ctx": settings.ollama_num_ctx,
+        "temperature": 0.1,
+    }
+    predict = settings.ollama_num_predict if num_predict is None else num_predict
+    if predict and int(predict) > 0:
+        options["num_predict"] = int(predict)
+    return options
+
+
 def llm_chat(
     messages: Sequence[dict[str, Any]],
     *,
     tools: list[dict[str, Any]],
     settings: Settings,
 ) -> dict[str, Any]:
-    """One model call with an explicit timeout.
+    """One model call with an explicit timeout, reused client and keep-alive.
 
     ollama-python builds its HTTP client with ``timeout=None``, so without this the
     request could block forever (and, with Telegram's default single-update
-    processing, block the whole bot).
+    processing, block the whole bot). The client is now reused across calls so the
+    HTTP connection pool survives between requests.
     """
 
     try:
         import ollama
 
-        client = ollama.Client(timeout=settings.ollama_timeout_s)
-        return client.chat(
-            model=settings.ollama_model,
-            messages=list(messages),
-            tools=tools,
-            options={"num_ctx": settings.ollama_num_ctx, "temperature": 0.1},
-        )
+        client = _get_ollama_client(ollama, settings.ollama_timeout_s)
+        kwargs: dict[str, Any] = {
+            "model": settings.ollama_model,
+            "messages": list(messages),
+            "tools": tools,
+            "options": _ollama_options(settings),
+        }
+        keep_alive = settings.ollama_keep_alive
+        if keep_alive not in (None, ""):
+            kwargs["keep_alive"] = keep_alive
+        return client.chat(**kwargs)
     except Exception as exc:  # noqa: BLE001 - normalised into typed errors
         text = f"{exc.__class__.__name__}: {exc}".lower()
         if "timeout" in text or "timed out" in text:
@@ -220,6 +281,74 @@ def llm_chat(
                 f"Ollama did not answer within {settings.ollama_timeout_s:.0f}s"
             ) from exc
         raise LLMUnavailable(f"Ollama call failed: {exc}") from exc
+
+
+def ollama_metrics(response: Any) -> dict[str, Any]:
+    """Extract non-sensitive latency facts from an Ollama response."""
+
+    facts: dict[str, Any] = {}
+    try:
+        def ns_ms(value: Any) -> float | None:
+            if value in (None, ""):
+                return None
+            try:
+                return round(float(value) / 1_000_000.0, 2)
+            except (TypeError, ValueError):
+                return None
+
+        load_ms = ns_ms(_field(response, "load_duration"))
+        if load_ms is not None:
+            facts["model_load_ms"] = load_ms
+            # A significant load duration means the model was not loaded yet.
+            facts["model_loaded"] = load_ms < 500.0
+        prompt_tokens = _field(response, "prompt_eval_count")
+        if prompt_tokens is not None:
+            facts["prompt_tokens"] = int(prompt_tokens)
+        eval_tokens = _field(response, "eval_count")
+        if eval_tokens is not None:
+            facts["eval_tokens"] = int(eval_tokens)
+    except Exception:
+        return facts
+    return facts
+
+
+def warm_up_model(settings: Settings) -> dict[str, Any]:
+    """Optional one-shot startup warm-up so the first real request is warm.
+
+    Generates a single token with a small context, bounded by a short timeout. It
+    never raises: a failed warm-up must not stop the bot.
+    """
+
+    started = time.perf_counter()
+    try:
+        import ollama
+
+        timeout = min(float(settings.ollama_timeout_s), 120.0)
+        client = _get_ollama_client(ollama, timeout)
+        kwargs: dict[str, Any] = {
+            "model": settings.ollama_model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "options": {
+                "num_ctx": min(int(settings.ollama_num_ctx), 512),
+                "num_predict": 1,
+                "temperature": 0.0,
+            },
+        }
+        keep_alive = settings.ollama_keep_alive
+        if keep_alive not in (None, ""):
+            kwargs["keep_alive"] = keep_alive
+        response = client.chat(**kwargs)
+        return {
+            "ok": True,
+            "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+            **ollama_metrics(response),
+        }
+    except Exception as exc:  # noqa: BLE001 - warm-up is best effort
+        return {
+            "ok": False,
+            "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+            "error": str(exc),
+        }
 
 
 def _field(obj: Any, name: str) -> Any:
@@ -412,7 +541,11 @@ class Agent:
         self.executor = executor
         self.settings = settings or get_settings()
         self.log = logger or get_logger()
+        # Schemas are serialised once per process instead of on every request.
         self.tools = executor.schemas()
+        self._schemas_by_name: dict[str, dict[str, Any]] = {
+            item["function"]["name"]: item for item in self.tools
+        }
 
     # ------------------------------------------------------------------
     def handle(
@@ -426,18 +559,68 @@ class Agent:
             new_request_id(), request_text=user_text, source="llm"
         )
 
+        profiler = context.metadata.get("perf") if isinstance(context.metadata, dict) else None
+        if not isinstance(profiler, RequestProfiler):
+            profiler = None
+        own_profiler = profiler is None
+        if profiler is None:
+            profiler = RequestProfiler(context.request_id)
+
+        with profiler.stage("intent_routing"):
+            if self.settings.tool_routing_enabled:
+                decision = classify_request(user_text)
+            else:
+                decision = GENERAL
+            tool_schemas, effective = resolve_tool_schemas(decision, self._schemas_by_name)
+
+        model_loaded: list[bool | None] = [None]
+
+        def finish(reply: AgentReply) -> AgentReply:
+            reply.category = effective.category
+            reply.tools_included = len(tool_schemas)
+            reply.model_loaded = model_loaded[0]
+            profiler.fact("route", "llm")
+            profiler.fact("category", effective.category)
+            profiler.fact("tools_included", len(tool_schemas))
+            profiler.fact("model", self.settings.ollama_model)
+            profiler.fact("tool_names", [item.action for item in reply.results])
+            profiler.fact("success", not reply.failed)
+            codes = [item.error_code for item in reply.results if item.error_code]
+            if codes:
+                profiler.fact("error_code", codes[0])
+            profiler.fact(
+                "timeout",
+                any(
+                    item.error_code and "timeout" in str(item.error_code)
+                    for item in reply.results
+                ),
+            )
+            profiler.fact("deterministic_response", reply.deterministic)
+            if own_profiler:
+                log_performance(
+                    self.log, profiler, enabled=self.settings.enable_performance_logging
+                )
+            return reply
+
         history.append({"role": "user", "content": user_text})
 
         results: list[ToolResult] = []
         final_text = ""
         rounds = 0
         exhausted = False
+        deterministic = False
 
         for round_index in range(1, max(1, self.settings.max_tool_rounds) + 1):
             rounds = round_index
 
             try:
-                response = self._chat(history, context)
+                response = self._chat(
+                    history,
+                    context,
+                    tools=tool_schemas,
+                    profiler=profiler,
+                    model_loaded=model_loaded,
+                )
             except LLMError as exc:
                 self.log.error(
                     "llm_failed",
@@ -446,14 +629,16 @@ class Agent:
                     error=str(exc),
                     round=round_index,
                 )
-                return AgentReply(
-                    text=(
-                        "❌ نتوانستم به مدل محلی (Ollama) وصل شوم یا پاسخ آن به موقع نرسید.\n"
-                        f"جزئیات: {exc}"
-                    ),
-                    results=results,
-                    failed=True,
-                    rounds=rounds,
+                return finish(
+                    AgentReply(
+                        text=(
+                            "❌ نتوانستم به مدل محلی (Ollama) وصل شوم یا پاسخ آن به موقع نرسید.\n"
+                            f"جزئیات: {exc}"
+                        ),
+                        results=results,
+                        failed=True,
+                        rounds=rounds,
+                    )
                 )
 
             assistant = _as_message_dict(response.get("message"))
@@ -465,13 +650,17 @@ class Agent:
                 break
 
             pending_requested = False
+            round_results: list[ToolResult] = []
             for call in tool_calls:
                 function = (call or {}).get("function") or {}
                 name = str(function.get("name") or "").strip()
                 raw_args = _parse_arguments(function.get("arguments") or {})
 
-                result = self.executor.run(name, raw_args, context)
+                with profiler.stage("tool_execution"):
+                    result = self.executor.run(name, raw_args, context)
+                profiler.add_tool_name(name)
                 results.append(result)
+                round_results.append(result)
 
                 history.append(
                     {
@@ -489,6 +678,22 @@ class Agent:
 
             if pending_requested:
                 break
+
+            # Deterministic completion for simple, single-step requests: when the
+            # routed category is narrow, the very first tool call succeeded and the
+            # tool result is already the complete answer, another model round trip
+            # would only rephrase it. Failures, typing, search-then-send flows and
+            # multi-step workflows still continue through the model.
+            if (
+                effective.specific
+                and effective.single_step
+                and round_index == 1
+                and round_results
+                and all(item.success for item in round_results)
+                and all(item.action in TERMINAL_TOOLS for item in round_results)
+            ):
+                deterministic = True
+                break
         else:
             exhausted = True
 
@@ -505,12 +710,14 @@ class Agent:
                     parts.append(summary)
             parts.append(render_confirmations(pending))
             text = "\n\n".join(part for part in parts if part)
-            return AgentReply(
-                text=text,
-                results=results,
-                failed=bool(hard_failures),
-                rounds=rounds,
-                pending=True,
+            return finish(
+                AgentReply(
+                    text=text,
+                    results=results,
+                    failed=bool(hard_failures),
+                    rounds=rounds,
+                    pending=True,
+                )
             )
 
         if exhausted:
@@ -532,24 +739,44 @@ class Agent:
                 f"({self.settings.max_tool_rounds} مرحله).\n"
                 + render_failures(results)
             )
-            return AgentReply(text=text, results=results, failed=True, rounds=rounds)
+            return finish(
+                AgentReply(text=text, results=results, failed=True, rounds=rounds)
+            )
 
         if failed:
             # Deterministic failure reporting: the model does not get to reword this.
             text = render_failures(results)
             if final_text:
                 text += f"\n\n(پاسخ مدل، فقط برای زمینه: {final_text})"
-            return AgentReply(text=text, results=results, failed=True, rounds=rounds)
+            return finish(
+                AgentReply(text=text, results=results, failed=True, rounds=rounds)
+            )
 
         if final_text:
             text = with_unverified_note(final_text, results)
         else:
             text = render_success(results)
 
-        return AgentReply(text=text, results=results, failed=False, rounds=rounds)
+        return finish(
+            AgentReply(
+                text=text,
+                results=results,
+                failed=False,
+                rounds=rounds,
+                deterministic=deterministic,
+            )
+        )
 
     # ------------------------------------------------------------------
-    def _chat(self, history: list[dict[str, Any]], context: ToolContext) -> dict[str, Any]:
+    def _chat(
+        self,
+        history: list[dict[str, Any]],
+        context: ToolContext,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        profiler: RequestProfiler | None = None,
+        model_loaded: list[bool | None] | None = None,
+    ) -> dict[str, Any]:
         trimmed = trim_history(
             history,
             max_messages=self.settings.history_max_messages,
@@ -564,6 +791,7 @@ class Agent:
             )
             history[:] = trimmed
 
+        tool_list = self.tools if tools is None else tools
         attempts = max(1, self.settings.llm_retries + 1)
 
         for attempt in range(1, attempts + 1):
@@ -574,8 +802,20 @@ class Agent:
                     model=self.settings.ollama_model,
                     attempt=attempt,
                     messages=len(history),
+                    tools=len(tool_list),
                 )
-                return llm_chat(history, tools=self.tools, settings=self.settings)
+                started = time.perf_counter()
+                if profiler is not None:
+                    profiler.count_llm_round()
+                response = llm_chat(history, tools=tool_list, settings=self.settings)
+                if profiler is not None:
+                    profiler.since("llm_wait", started)
+                    metrics = ollama_metrics(response)
+                    for key, value in metrics.items():
+                        profiler.fact(key, value)
+                    if model_loaded is not None and metrics.get("model_loaded") is not None:
+                        model_loaded[0] = bool(metrics["model_loaded"])
+                return response
             except LLMError as exc:
                 retryable = getattr(exc, "retryable", False)
                 if attempt >= attempts or not retryable:
